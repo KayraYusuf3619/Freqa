@@ -4,7 +4,7 @@ import CryptoKit
 class YouTubeManager {
     static let shared = YouTubeManager()
     private let origin = "https://music.youtube.com"
-    private let syncQueue = DispatchQueue(label: "com.archivetune.yt.sync")
+    private let syncQueue = DispatchQueue(label: "com.freqa.yt.sync")
 
     private var webMusicContext: [String: Any] {
         return [
@@ -315,7 +315,7 @@ class YouTubeManager {
         if let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
            let url = URL(string: "https://lrclib.net/api/search?q=\(encoded)") {
             var req = URLRequest(url: url)
-            req.setValue("ArchiveTune-iOS/2.0", forHTTPHeaderField: "User-Agent")
+            req.setValue("Freqa-iOS/2.1", forHTTPHeaderField: "User-Agent")
             URLSession.shared.dataTask(with: req) { data, _, _ in
                 var localBatch: [LyricSearchResult] = []
                 if let data = data,
@@ -381,7 +381,7 @@ class YouTubeManager {
         }
 
         var request = URLRequest(url: url)
-        request.setValue("ArchiveTune-iOS/2.0", forHTTPHeaderField: "User-Agent")
+        request.setValue("Freqa-iOS/2.1", forHTTPHeaderField: "User-Agent")
 
         URLSession.shared.dataTask(with: request) { data, _, _ in
             guard let data = data,

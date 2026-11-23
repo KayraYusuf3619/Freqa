@@ -9,7 +9,7 @@ final class LibraryStore {
     static let shared = LibraryStore()
 
     private let fileManager = FileManager.default
-    private let queue = DispatchQueue(label: "com.archivetune.librarystore", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.freqa.librarystore", qos: .userInitiated)
 
     private(set) var likedSongs: [Song] = []
     private(set) var customPlaylists: [Playlist] = []
@@ -25,7 +25,7 @@ final class LibraryStore {
 
     private var storeDirectory: URL {
         let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let dir = docs.appendingPathComponent("ArchiveTuneStore", isDirectory: true)
+        let dir = docs.appendingPathComponent("FreqaStore", isDirectory: true)
         if !fileManager.fileExists(atPath: dir.path) {
             try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
         }
