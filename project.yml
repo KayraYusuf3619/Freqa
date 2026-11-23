@@ -16,6 +16,10 @@ targets:
     deploymentTarget: "15.0"
     sources:
       - Sources
+      - Resources
+    settings:
+      base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: Info.plist
       properties:

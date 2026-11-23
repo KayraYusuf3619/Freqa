@@ -1,6 +1,10 @@
-# Freqa
+<p align="center">
+  <img src="assets/logo.png" width="128" alt="Freqa Logo" />
+</p>
 
-**Freqa** is a fast, ad-free, open-source music streaming and offline audio player for iOS built in native Swift and UIKit.
+<h1 align="center">Freqa</h1>
+
+<p align="center">Fast, ad-free, open-source music streaming and offline audio player for iOS.</p>
 
 ## Features
 
