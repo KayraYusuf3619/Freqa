@@ -1,0 +1,807 @@
+import Foundation
+import CryptoKit
+
+class YouTubeManager {
+    static let shared = YouTubeManager()
+    private let origin = "https://music.youtube.com"
+    private let syncQueue = DispatchQueue(label: "com.archivetune.yt.sync")
+
+    private var webMusicContext: [String: Any] {
+        return [
+            "context": [
+                "client": [
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": "1.20240724.00.00",
+                    "hl": "en",
+                    "gl": "US"
+                ]
+            ]
+        ]
+    }
+
+    private func addAuthHeaders(to request: inout URLRequest) {
+        if let cookies = UserDefaults.standard.string(forKey: "YTCookies"),
+           let sapisid = UserDefaults.standard.string(forKey: "SAPISID") {
+            request.setValue(cookies, forHTTPHeaderField: "Cookie")
+            request.setValue(origin, forHTTPHeaderField: "Origin")
+            request.setValue(origin, forHTTPHeaderField: "X-Origin")
+            request.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
+
+            let timestamp = Int(Date().timeIntervalSince1970)
+            let input = "\(timestamp) \(sapisid) \(origin)"
+            let hash = Insecure.SHA1.hash(data: Data(input.utf8))
+            let hashString = hash.map { String(format: "%02x", $0) }.joined()
+            request.setValue("SAPISIDHASH \(timestamp)_\(hashString)", forHTTPHeaderField: "Authorization")
+        } else {
+            request.setValue(origin, forHTTPHeaderField: "Origin")
+        }
+    }
+
+    // MARK: - Search Music & Playlists
+    func searchMusic(query: String, completion: @escaping ([Song]) -> Void) {
+        guard let url = URL(string: "\(origin)/youtubei/v1/search") else {
+            DispatchQueue.main.async { completion([]) }
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        addAuthHeaders(to: &request)
+
+        var payload = webMusicContext
+        payload["query"] = query
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            guard let data = data, let json = try? JSONSerialization.jsonObject(with: data) else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+            let songs = self.parseSongs(from: json)
+            DispatchQueue.main.async { completion(songs) }
+        }.resume()
+    }
+
+    func searchAll(query: String, completion: @escaping ([Song], [Playlist]) -> Void) {
+        guard let url = URL(string: "\(origin)/youtubei/v1/search") else {
+            DispatchQueue.main.async { completion([], []) }
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        addAuthHeaders(to: &request)
+
+        var payload = webMusicContext
+        payload["query"] = query
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            guard let data = data, let json = try? JSONSerialization.jsonObject(with: data) else {
+                DispatchQueue.main.async { completion([], []) }
+                return
+            }
+            let songs = self.parseSongs(from: json)
+            let playlists = self.parsePlaylists(from: json)
+            DispatchQueue.main.async { completion(songs, playlists) }
+        }.resume()
+    }
+
+    // MARK: - Related Songs / Song Radio / Autoplay (Spotify Radio & Smart Shuffle)
+    func fetchRelatedSongs(for song: Song, completion: @escaping ([Song]) -> Void) {
+        guard !song.isLocalImport else {
+            searchMusic(query: "\(song.artist) \(song.title) mix", completion: completion)
+            return
+        }
+        guard let url = URL(string: "\(origin)/youtubei/v1/next") else {
+            DispatchQueue.main.async { completion([]) }
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        addAuthHeaders(to: &request)
+
+        var payload = webMusicContext
+        payload["videoId"] = song.id
+        payload["playlistId"] = "RDAMVM\(song.id)"
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            var related: [Song] = []
+            if let data = data, let json = try? JSONSerialization.jsonObject(with: data) {
+                related = self.parseUpNextSongs(from: json).filter { $0.id != song.id }
+            }
+            if related.isEmpty {
+                // Fallback to artist-based search
+                self.searchMusic(query: "\(song.artist) songs") { fallback in
+                    completion(fallback.filter { $0.id != song.id })
+                }
+            } else {
+                DispatchQueue.main.async { completion(related) }
+            }
+        }.resume()
+    }
+
+    private func parseUpNextSongs(from json: Any) -> [Song] {
+        var songs: [Song] = []
+        var seen = Set<String>()
+
+        func walk(_ node: Any) {
+            if let dict = node as? [String: Any] {
+                if let item = dict["playlistPanelVideoRenderer"] as? [String: Any],
+                   let vid = item["videoId"] as? String,
+                   vid.count == 11,
+                   !seen.contains(vid) {
+                    seen.insert(vid)
+                    let title = ((item["title"] as? [String: Any])?["runs"] as? [[String: Any]])?.first?["text"] as? String ?? "Unknown"
+                    let artistRuns = ((item["longBylineText"] as? [String: Any])?["runs"] as? [[String: Any]])
+                        ?? ((item["shortBylineText"] as? [String: Any])?["runs"] as? [[String: Any]]) ?? []
+                    let artist = extractCleanArtist(from: artistRuns)
+                    var coverUrl: String?
+                    if let thumbs = (item["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]],
+                       let best = thumbs.last?["url"] as? String {
+                        coverUrl = (best.components(separatedBy: "=").first ?? best) + "=w1000-h1000"
+                    }
+                    let duration = ((item["lengthText"] as? [String: Any])?["runs"] as? [[String: Any]])?.first?["text"] as? String
+                    let downloaded = DownloadManager.shared.isSongDownloaded(vid)
+                    let liked = LibraryStore.shared.isLiked(vid)
+                    songs.append(Song(id: vid, title: title, artist: artist, coverUrl: coverUrl, duration: duration, isDownloaded: downloaded, isLiked: liked, localFilePath: downloaded ? "\(vid).m4a" : nil))
+                }
+                for val in dict.values { walk(val) }
+            } else if let arr = node as? [Any] {
+                for el in arr { walk(el) }
+            }
+        }
+        walk(json)
+        return songs
+    }
+
+    // MARK: - Home Feed
+    func fetchHomeFeed(completion: @escaping ([HomeFeedSection]) -> Void) {
+        guard let url = URL(string: "\(origin)/youtubei/v1/browse") else {
+            DispatchQueue.main.async { completion([]) }
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        addAuthHeaders(to: &request)
+
+        var payload = webMusicContext
+        payload["browseId"] = UserDefaults.standard.string(forKey: "YTCookies") != nil ? "FEmusic_home" : "FEmusic_explore"
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            guard let data = data, let json = try? JSONSerialization.jsonObject(with: data) else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+            var sections: [HomeFeedSection] = []
+            self.findCarousels(in: json) { title, items in
+                let songs = self.parseSongs(from: items)
+                if !songs.isEmpty {
+                    sections.append(HomeFeedSection(title: title, items: songs))
+                }
+            }
+            DispatchQueue.main.async { completion(sections) }
+        }.resume()
+    }
+
+    // MARK: - Account Playlists Fetching
+    func fetchUserPlaylists(completion: @escaping ([Playlist]) -> Void) {
+        let hasAuth = UserDefaults.standard.string(forKey: "YTCookies") != nil
+        guard hasAuth, let url = URL(string: "\(origin)/youtubei/v1/browse") else {
+            fetchFeaturedPlaylistsFallback(completion: completion)
+            return
+        }
+
+        var results: [Playlist] = [
+            Playlist(id: "VLLM", title: "YouTube Liked Music", subtitle: "Synced from YouTube Music", coverUrl: nil, songs: [])
+        ]
+        let group = DispatchGroup()
+        let browseEndpoints = ["FEmusic_liked_playlists", "FEmusic_library_landing"]
+
+        for browseId in browseEndpoints {
+            group.enter()
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            addAuthHeaders(to: &request)
+
+            var payload = webMusicContext
+            payload["browseId"] = browseId
+            request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+            URLSession.shared.dataTask(with: request) { data, _, _ in
+                if let data = data, let json = try? JSONSerialization.jsonObject(with: data) {
+                    let parsed = self.parsePlaylists(from: json)
+                    self.syncQueue.async {
+                        for pl in parsed where !results.contains(where: { $0.id == pl.id }) {
+                            results.append(pl)
+                        }
+                        group.leave()
+                    }
+                } else {
+                    group.leave()
+                }
+            }.resume()
+        }
+
+        group.notify(queue: .main) {
+            if results.count <= 1 {
+                self.fetchFeaturedPlaylistsFallback { fallback in
+                    completion(results + fallback)
+                }
+            } else {
+                completion(results)
+            }
+        }
+    }
+
+    private func fetchFeaturedPlaylistsFallback(completion: @escaping ([Playlist]) -> Void) {
+        guard let url = URL(string: "\(origin)/youtubei/v1/search") else {
+            DispatchQueue.main.async { completion([]) }
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        addAuthHeaders(to: &request)
+
+        var payload = webMusicContext
+        payload["query"] = "Top Hits & Popular Playlists"
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            guard let data = data, let json = try? JSONSerialization.jsonObject(with: data) else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+            let playlists = self.parsePlaylists(from: json)
+            DispatchQueue.main.async { completion(playlists) }
+        }.resume()
+    }
+
+    func fetchPlaylistSongs(browseId: String, completion: @escaping ([Song]) -> Void) {
+        if let localPl = LibraryStore.shared.playlist(byId: browseId) {
+            DispatchQueue.main.async { completion(localPl.songs) }
+            return
+        }
+        guard let url = URL(string: "\(origin)/youtubei/v1/browse") else {
+            DispatchQueue.main.async { completion([]) }
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        addAuthHeaders(to: &request)
+
+        var payload = webMusicContext
+        let formattedId = (browseId.hasPrefix("VL") || browseId.hasPrefix("MP") || browseId.hasPrefix("FE")) ? browseId : "VL\(browseId)"
+        payload["browseId"] = formattedId
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            guard let data = data, let json = try? JSONSerialization.jsonObject(with: data) else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+            let songs = self.parseSongs(from: json)
+            DispatchQueue.main.async { completion(songs) }
+        }.resume()
+    }
+
+    // MARK: - Multi-Provider Word-Synced Lyrics Engine
+    func fetchLyrics(song: Song, provider: String, completion: @escaping ([LyricLine]) -> Void) {
+        switch provider {
+        case "LRCLIB":
+            fetchFromLRCLIB(song: song, fuzzyOnly: false, completion: completion)
+        case "NetEase":
+            fetchFromNetEase(song: song, completion: completion)
+        case "Fuzzy":
+            fetchFromLRCLIB(song: song, fuzzyOnly: true, completion: completion)
+        default:
+            fetchFromYouTubeNative(song: song, completion: completion)
+        }
+    }
+
+    func searchAllLyricsProviders(query: String, song: Song, completion: @escaping ([LyricSearchResult]) -> Void) {
+        var allResults: [LyricSearchResult] = []
+        let group = DispatchGroup()
+
+        // 1. LRCLIB Search
+        group.enter()
+        if let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let url = URL(string: "https://lrclib.net/api/search?q=\(encoded)") {
+            var req = URLRequest(url: url)
+            req.setValue("ArchiveTune-iOS/2.0", forHTTPHeaderField: "User-Agent")
+            URLSession.shared.dataTask(with: req) { data, _, _ in
+                var localBatch: [LyricSearchResult] = []
+                if let data = data,
+                   let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                    for item in arr.prefix(8) {
+                        let title = item["trackName"] as? String ?? "Unknown"
+                        let artist = item["artistName"] as? String ?? "Unknown"
+                        let id = "\(item["id"] ?? UUID().uuidString)"
+                        if let synced = item["syncedLyrics"] as? String, !synced.isEmpty {
+                            let parsed = self.parseLRCWithWordSync(synced)
+                            if !parsed.isEmpty {
+                                localBatch.append(LyricSearchResult(id: id, title: title, artist: artist, provider: "LRCLIB Synced", isSynced: true, lines: parsed))
+                            }
+                        } else if let plain = item["plainLyrics"] as? String, !plain.isEmpty {
+                            let lines = self.buildPlainWordLines(plain)
+                            localBatch.append(LyricSearchResult(id: id, title: title, artist: artist, provider: "LRCLIB Plain", isSynced: false, lines: lines))
+                        }
+                    }
+                }
+                self.syncQueue.async {
+                    allResults.append(contentsOf: localBatch)
+                    group.leave()
+                }
+            }.resume()
+        } else {
+            group.leave()
+        }
+
+        // 2. NetEase Search
+        group.enter()
+        searchNetEaseCandidates(query: query) { netEaseResults in
+            self.syncQueue.async {
+                allResults.append(contentsOf: netEaseResults)
+                group.leave()
+            }
+        }
+
+        group.notify(queue: .main) {
+            completion(allResults)
+        }
+    }
+
+    private func cleanQueryText(_ input: String) -> String {
+        var s = input
+        if let parenRange = s.range(of: "\\s*\\([^)]*\\)", options: .regularExpression) {
+            s.removeSubrange(parenRange)
+        }
+        if let bracketRange = s.range(of: "\\s*\\[[^\\]]*\\]", options: .regularExpression) {
+            s.removeSubrange(bracketRange)
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func fetchFromLRCLIB(song: Song, fuzzyOnly: Bool, completion: @escaping ([LyricLine]) -> Void) {
+        let titleClean = cleanQueryText(song.title)
+        let artistClean = cleanQueryText(song.artist)
+        let query = (fuzzyOnly || artistClean.lowercased().contains("unknown") || artistClean == "Local File") ? titleClean : "\(titleClean) \(artistClean)"
+
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://lrclib.net/api/search?q=\(encoded)") else {
+            DispatchQueue.main.async { completion([LyricLine(timeInSeconds: 0, text: "Invalid query.")]) }
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.setValue("ArchiveTune-iOS/2.0", forHTTPHeaderField: "User-Agent")
+
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            guard let data = data,
+                  let results = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+                  !results.isEmpty else {
+                self.fetchFromNetEase(song: song, completion: completion)
+                return
+            }
+
+            if let syncedMatch = results.first(where: { ($0["syncedLyrics"] as? String)?.isEmpty == false }),
+               let syncedText = syncedMatch["syncedLyrics"] as? String {
+                let parsed = self.parseLRCWithWordSync(syncedText)
+                if !parsed.isEmpty {
+                    DispatchQueue.main.async { completion(parsed) }
+                    return
+                }
+            }
+
+            if let plainMatch = results.first(where: { ($0["plainLyrics"] as? String)?.isEmpty == false }),
+               let plainText = plainMatch["plainLyrics"] as? String {
+                let lines = self.buildPlainWordLines(plainText)
+                DispatchQueue.main.async { completion(lines) }
+                return
+            }
+
+            self.fetchFromNetEase(song: song, completion: completion)
+        }.resume()
+    }
+
+    private func fetchFromNetEase(song: Song, completion: @escaping ([LyricLine]) -> Void) {
+        let query = "\(cleanQueryText(song.title)) \(cleanQueryText(song.artist))"
+        searchNetEaseCandidates(query: query) { results in
+            if let first = results.first {
+                DispatchQueue.main.async { completion(first.lines) }
+            } else {
+                self.fetchFromYouTubeNative(song: song, completion: completion)
+            }
+        }
+    }
+
+    private func searchNetEaseCandidates(query: String, completion: @escaping ([LyricSearchResult]) -> Void) {
+        guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let searchUrl = URL(string: "https://music.163.com/api/search/get?s=\(encoded)&type=1&limit=3") else {
+            completion([])
+            return
+        }
+
+        var request = URLRequest(url: searchUrl)
+        request.httpMethod = "POST"
+        request.setValue("https://music.163.com", forHTTPHeaderField: "Referer")
+
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            guard let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let result = json["result"] as? [String: Any],
+                  let songs = result["songs"] as? [[String: Any]], !songs.isEmpty else {
+                completion([])
+                return
+            }
+
+            var foundResults: [LyricSearchResult] = []
+            let group = DispatchGroup()
+
+            for s in songs.prefix(3) {
+                guard let songId = s["id"] as? Int else { continue }
+                let sTitle = s["name"] as? String ?? "Unknown"
+                let sArtist = ((s["artists"] as? [[String: Any]])?.first?["name"] as? String) ?? "Artist"
+
+                group.enter()
+                if let lrcUrl = URL(string: "https://music.163.com/api/song/lyric?id=\(songId)&lv=1&kv=1&tv=-1") {
+                    URLSession.shared.dataTask(with: lrcUrl) { lData, _, _ in
+                        var matched: LyricSearchResult?
+                        if let lData = lData,
+                           let lJson = try? JSONSerialization.jsonObject(with: lData) as? [String: Any],
+                           let lrcObj = lJson["lrc"] as? [String: Any],
+                           let lrcText = lrcObj["lyric"] as? String {
+                            let parsed = self.parseLRCWithWordSync(lrcText)
+                            if !parsed.isEmpty {
+                                matched = LyricSearchResult(id: "\(songId)", title: sTitle, artist: sArtist, provider: "NetEase Word-Sync", isSynced: true, lines: parsed)
+                            }
+                        }
+                        self.syncQueue.async {
+                            if let matched = matched {
+                                foundResults.append(matched)
+                            }
+                            group.leave()
+                        }
+                    }.resume()
+                } else {
+                    group.leave()
+                }
+            }
+
+            group.notify(queue: .main) {
+                completion(foundResults)
+            }
+        }.resume()
+    }
+
+    // MARK: - Word-by-Word LRC Parser & Interpolator
+    func parseLRCWithWordSync(_ lrcString: String) -> [LyricLine] {
+        var rawLines: [(time: Double, text: String, inlineWords: [LyricWord])] = []
+        let lines = lrcString.components(separatedBy: "\n")
+
+        for line in lines {
+            guard line.hasPrefix("["), let bracketEnd = line.firstIndex(of: "]") else { continue }
+            let timeStr = String(line[line.index(after: line.startIndex)..<bracketEnd])
+            var lyricText = String(line[line.index(after: bracketEnd)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let parts = timeStr.split(separator: ":")
+            guard parts.count == 2, let mins = Double(parts[0]), let secs = Double(parts[1]) else { continue }
+            let lineStart = (mins * 60.0) + secs
+
+            var inlineWords: [LyricWord] = []
+            if lyricText.contains("<") && lyricText.contains(">") {
+                let pattern = "<(\\d{2}):(\\d{2}\\.\\d{1,3})>([^<]*)"
+                if let regex = try? NSRegularExpression(pattern: pattern) {
+                    let nsStr = lyricText as NSString
+                    let matches = regex.matches(in: lyricText, range: NSRange(location: 0, length: nsStr.length))
+                    var cleanWords: [String] = []
+                    var wordStarts: [Double] = []
+
+                    for match in matches {
+                        if let m = Double(nsStr.substring(with: match.range(at: 1))),
+                           let s = Double(nsStr.substring(with: match.range(at: 2))) {
+                            let wText = nsStr.substring(with: match.range(at: 3)).trimmingCharacters(in: .whitespaces)
+                            if !wText.isEmpty {
+                                wordStarts.append((m * 60.0) + s)
+                                cleanWords.append(wText)
+                            }
+                        }
+                    }
+                    if !cleanWords.isEmpty {
+                        lyricText = cleanWords.joined(separator: " ")
+                        for i in 0..<cleanWords.count {
+                            let st = wordStarts[i]
+                            let et = (i + 1 < wordStarts.count) ? wordStarts[i + 1] : (st + 0.5)
+                            inlineWords.append(LyricWord(startTime: st, endTime: et, text: cleanWords[i]))
+                        }
+                    }
+                }
+            }
+
+            rawLines.append((time: lineStart, text: lyricText.isEmpty ? "♪" : lyricText, inlineWords: inlineWords))
+        }
+
+        var finalLines: [LyricLine] = []
+        for i in 0..<rawLines.count {
+            let current = rawLines[i]
+            let nextTime = (i + 1 < rawLines.count) ? rawLines[i + 1].time : (current.time + 4.5)
+            let lineDuration = max(0.8, min(nextTime - current.time, 6.5))
+
+            if !current.inlineWords.isEmpty {
+                finalLines.append(LyricLine(timeInSeconds: current.time, duration: lineDuration, text: current.text, words: current.inlineWords))
+            } else {
+                let tokens = current.text.split(separator: " ").map(String.init)
+                let totalChars = max(1, tokens.reduce(0) { $0 + $1.count })
+                var generatedWords: [LyricWord] = []
+                var cursor = current.time
+                let activeSpan = lineDuration * 0.88
+
+                for token in tokens {
+                    let fraction = Double(max(1, token.count)) / Double(totalChars)
+                    let wordDur = activeSpan * fraction
+                    generatedWords.append(LyricWord(startTime: cursor, endTime: cursor + wordDur, text: token))
+                    cursor += wordDur
+                }
+                finalLines.append(LyricLine(timeInSeconds: current.time, duration: lineDuration, text: current.text, words: generatedWords))
+            }
+        }
+        return finalLines
+    }
+
+    private func buildPlainWordLines(_ plainText: String) -> [LyricLine] {
+        let raw = plainText.components(separatedBy: "\n")
+        return raw.enumerated().map { idx, line in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            let start = Double(idx) * 3.5
+            let text = trimmed.isEmpty ? "♪" : trimmed
+            let tokens = text.split(separator: " ").map(String.init)
+            var words: [LyricWord] = []
+            let step = 3.0 / Double(max(1, tokens.count))
+            for (wIdx, token) in tokens.enumerated() {
+                let st = start + (Double(wIdx) * step)
+                words.append(LyricWord(startTime: st, endTime: st + step, text: token))
+            }
+            return LyricLine(timeInSeconds: start, duration: 3.5, text: text, words: words)
+        }
+    }
+
+    private func fetchFromYouTubeNative(song: Song, completion: @escaping ([LyricLine]) -> Void) {
+        guard !song.isLocalImport, let nextUrl = URL(string: "\(origin)/youtubei/v1/next") else {
+            DispatchQueue.main.async {
+                completion([LyricLine(timeInSeconds: 0, text: "Tap Search above to find lyrics from providers.")])
+            }
+            return
+        }
+        var request = URLRequest(url: nextUrl)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        addAuthHeaders(to: &request)
+
+        var payload = webMusicContext
+        payload["videoId"] = song.id
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            guard let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data),
+                  let lyricsBrowseId = self.findLyricsBrowseId(in: json) else {
+                DispatchQueue.main.async {
+                    completion([LyricLine(timeInSeconds: 0, text: "Tap the Search icon above to search lyrics providers.")])
+                }
+                return
+            }
+
+            guard let browseUrl = URL(string: "\(self.origin)/youtubei/v1/browse") else { return }
+            var browseReq = URLRequest(url: browseUrl)
+            browseReq.httpMethod = "POST"
+            browseReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            self.addAuthHeaders(to: &browseReq)
+
+            var browsePayload = self.webMusicContext
+            browsePayload["browseId"] = lyricsBrowseId
+            browseReq.httpBody = try? JSONSerialization.data(withJSONObject: browsePayload)
+
+            URLSession.shared.dataTask(with: browseReq) { bData, _, _ in
+                guard let bData = bData,
+                      let bJson = try? JSONSerialization.jsonObject(with: bData),
+                      let rawLyrics = self.findDescriptionText(in: bJson) else {
+                    DispatchQueue.main.async {
+                        completion([LyricLine(timeInSeconds: 0, text: "Tap the Search icon above to search lyrics providers.")])
+                    }
+                    return
+                }
+                let lines = self.buildPlainWordLines(rawLyrics)
+                DispatchQueue.main.async { completion(lines) }
+            }.resume()
+        }.resume()
+    }
+
+    private func findLyricsBrowseId(in node: Any) -> String? {
+        if let dict = node as? [String: Any] {
+            if let bid = dict["browseId"] as? String, bid.hasPrefix("MPLYt") { return bid }
+            for val in dict.values { if let found = findLyricsBrowseId(in: val) { return found } }
+        } else if let arr = node as? [Any] {
+            for item in arr { if let found = findLyricsBrowseId(in: item) { return found } }
+        }
+        return nil
+    }
+
+    private func findDescriptionText(in node: Any) -> String? {
+        if let dict = node as? [String: Any] {
+            if let shelf = dict["musicDescriptionShelfRenderer"] as? [String: Any],
+               let desc = shelf["description"] as? [String: Any],
+               let runs = desc["runs"] as? [[String: Any]] {
+                return runs.compactMap { $0["text"] as? String }.joined()
+            }
+            for val in dict.values { if let found = findDescriptionText(in: val) { return found } }
+        } else if let arr = node as? [Any] {
+            for item in arr { if let found = findDescriptionText(in: item) { return found } }
+        }
+        return nil
+    }
+
+    // MARK: - Parsers
+    private func extractCleanArtist(from runs: [[String: Any]]) -> String {
+        let ignoredWords: Set<String> = ["song", "video", "album", "single", "ep", "•", "explicit", "views", "likes"]
+        var candidates: [String] = []
+
+        for run in runs {
+            guard let text = (run["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { continue }
+            let lower = text.lowercased()
+            if ignoredWords.contains(lower) { continue }
+            if lower.contains("views") || lower.contains("plays") || lower.contains("subscribers") { continue }
+            if text.range(of: "^\\d{1,2}:\\d{2}(:\\d{2})?$", options: .regularExpression) != nil { continue }
+            candidates.append(text)
+        }
+        return candidates.first ?? "Unknown Artist"
+    }
+
+    private func parseSongs(from json: Any) -> [Song] {
+        var songs: [Song] = []
+        var seenIds = Set<String>()
+
+        func search(_ node: Any) {
+            if let dict = node as? [String: Any] {
+                if let item = dict["musicResponsiveListItemRenderer"] as? [String: Any] ?? dict["musicTwoRowItemRenderer"] as? [String: Any] {
+                    var videoId: String?
+                    var title = "Unknown"
+                    var artist = "Unknown Artist"
+                    var coverUrl: String?
+
+                    func findId(in subNode: Any) -> String? {
+                        if let d = subNode as? [String: Any] {
+                            if let vid = d["videoId"] as? String { return vid }
+                            for v in d.values { if let res = findId(in: v) { return res } }
+                        } else if let a = subNode as? [Any] {
+                            for i in a { if let res = findId(in: i) { return res } }
+                        }
+                        return nil
+                    }
+                    videoId = findId(in: item)
+
+                    if let flexColumns = item["flexColumns"] as? [[String: Any]] {
+                        if flexColumns.count > 0,
+                           let runs = ((flexColumns[0]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any])?["text"] as? [String: Any])?["runs"] as? [[String: Any]],
+                           let firstText = runs.first?["text"] as? String {
+                            title = firstText
+                        }
+                        if flexColumns.count > 1,
+                           let subtitleRuns = ((flexColumns[1]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any])?["text"] as? [String: Any])?["runs"] as? [[String: Any]] {
+                            artist = extractCleanArtist(from: subtitleRuns)
+                        }
+                    } else if let titleRuns = (item["title"] as? [String: Any])?["runs"] as? [[String: Any]],
+                              let first = titleRuns.first?["text"] as? String {
+                        title = first
+                        if let subRuns = (item["subtitle"] as? [String: Any])?["runs"] as? [[String: Any]] {
+                            artist = extractCleanArtist(from: subRuns)
+                        }
+                    }
+
+                    if let thumbnailObj = (item["thumbnail"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any] ?? item["thumbnailRenderer"] as? [String: Any],
+                       let thumbs = (thumbnailObj["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]],
+                       let bestThumb = thumbs.last?["url"] as? String {
+                        coverUrl = (bestThumb.components(separatedBy: "=").first ?? bestThumb) + "=w1000-h1000"
+                    }
+
+                    if let vid = videoId, vid.count == 11, !seenIds.contains(vid) {
+                        seenIds.insert(vid)
+                        let downloaded = DownloadManager.shared.isSongDownloaded(vid)
+                        let liked = LibraryStore.shared.isLiked(vid)
+                        songs.append(Song(id: vid, title: title, artist: artist, coverUrl: coverUrl, duration: nil, isDownloaded: downloaded, isLiked: liked, localFilePath: downloaded ? "\(vid).m4a" : nil))
+                    }
+                }
+                for value in dict.values { search(value) }
+            } else if let array = node as? [Any] {
+                for item in array { search(item) }
+            }
+        }
+        search(json)
+        return songs
+    }
+
+    private func parsePlaylists(from json: Any) -> [Playlist] {
+        var playlists: [Playlist] = []
+        var seenIds = Set<String>()
+
+        func search(_ node: Any) {
+            if let dict = node as? [String: Any] {
+                if let item = dict["musicTwoRowItemRenderer"] as? [String: Any] ?? dict["musicResponsiveListItemRenderer"] as? [String: Any] {
+                    var browseId: String?
+                    func findBrowseId(in subNode: Any) -> String? {
+                        if let d = subNode as? [String: Any] {
+                            if let bid = d["browseId"] as? String, (bid.hasPrefix("VL") || bid.hasPrefix("PL") || bid.hasPrefix("RD")) {
+                                return bid
+                            }
+                            for v in d.values { if let res = findBrowseId(in: v) { return res } }
+                        } else if let a = subNode as? [Any] {
+                            for i in a { if let res = findBrowseId(in: i) { return res } }
+                        }
+                        return nil
+                    }
+                    browseId = findBrowseId(in: item)
+
+                    var title = "Playlist"
+                    var subtitle = "YouTube Music"
+                    var coverUrl: String?
+
+                    if let titleRuns = (item["title"] as? [String: Any])?["runs"] as? [[String: Any]],
+                       let first = titleRuns.first?["text"] as? String {
+                        title = first
+                    } else if let flexColumns = item["flexColumns"] as? [[String: Any]],
+                              flexColumns.count > 0,
+                              let runs = ((flexColumns[0]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any])?["text"] as? [String: Any])?["runs"] as? [[String: Any]],
+                              let first = runs.first?["text"] as? String {
+                        title = first
+                    }
+
+                    if let subRuns = (item["subtitle"] as? [String: Any])?["runs"] as? [[String: Any]] {
+                        subtitle = subRuns.compactMap { $0["text"] as? String }.joined()
+                    }
+                    if let thumbnailObj = (item["thumbnailRenderer"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any] ?? (item["thumbnail"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any],
+                       let thumbs = (thumbnailObj["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]],
+                       let bestThumb = thumbs.last?["url"] as? String {
+                        coverUrl = (bestThumb.components(separatedBy: "=").first ?? bestThumb) + "=w600-h600"
+                    }
+
+                    if let bid = browseId, !seenIds.contains(bid) {
+                        seenIds.insert(bid)
+                        playlists.append(Playlist(id: bid, title: title, subtitle: subtitle, coverUrl: coverUrl, songs: []))
+                    }
+                }
+                for value in dict.values { search(value) }
+            } else if let array = node as? [Any] {
+                for item in array { search(item) }
+            }
+        }
+        search(json)
+        return playlists
+    }
+
+    private func findCarousels(in node: Any, completion: (String, Any) -> Void) {
+        if let dict = node as? [String: Any] {
+            if let carousel = dict["musicCarouselShelfRenderer"] as? [String: Any] {
+                var title = "Recommended"
+                if let header = carousel["header"] as? [String: Any],
+                   let titleRenderer = header["musicCarouselShelfBasicHeaderRenderer"] as? [String: Any],
+                   let runs = (titleRenderer["title"] as? [String: Any])?["runs"] as? [[String: Any]],
+                   let text = runs.first?["text"] as? String {
+                    title = text
+                }
+                if let contents = carousel["contents"] {
+                    completion(title, contents)
+                }
+            }
+            for value in dict.values { findCarousels(in: value, completion: completion) }
+        } else if let array = node as? [Any] {
+            for item in array { findCarousels(in: item, completion: completion) }
+        }
+    }
+}
