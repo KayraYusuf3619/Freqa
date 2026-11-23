@@ -49,7 +49,7 @@ class StatsViewController: UIViewController, UITableViewDelegate, UITableViewDat
         container.addSubview(card)
 
         let badge = UILabel()
-        badge.text = "ARCHIVETUNE WRAPPED"
+        badge.text = "FREQA WRAPPED"
         badge.font = .systemFont(ofSize: 11, weight: .heavy)
         badge.textColor = .spotifyGreen
         badge.translatesAutoresizingMaskIntoConstraints = false
@@ -111,7 +111,7 @@ class StatsViewController: UIViewController, UITableViewDelegate, UITableViewDat
                 .font: UIFont.systemFont(ofSize: 32, weight: .heavy),
                 .foregroundColor: UIColor.spotifyGreen
             ]
-            "ARCHIVETUNE WRAPPED".draw(at: CGPoint(x: 48, y: 64), withAttributes: titleAttr)
+            "FREQA WRAPPED".draw(at: CGPoint(x: 48, y: 64), withAttributes: titleAttr)
 
             let minsAttr: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: 64, weight: .black),
@@ -144,7 +144,7 @@ class StatsViewController: UIViewController, UITableViewDelegate, UITableViewDat
                 .font: UIFont.systemFont(ofSize: 18, weight: .semibold),
                 .foregroundColor: UIColor.spotifyGreen
             ]
-            "ArchiveTune iOS".draw(at: CGPoint(x: 48, y: 890), withAttributes: footerAttr)
+            "Freqa iOS".draw(at: CGPoint(x: 48, y: 890), withAttributes: footerAttr)
         }
 
         let activity = UIActivityViewController(activityItems: [image], applicationActivities: nil)

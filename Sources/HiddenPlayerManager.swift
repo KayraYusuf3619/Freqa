@@ -9,6 +9,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     private var webView: WKWebView!
     private var avPlayer: AVPlayer?
+    private var playerItemStatusObserver: NSKeyValueObservation?
     private var silentKeepAlivePlayer: AVAudioPlayer?
     private var timeObserverToken: Any?
     private var usingNativePlayer = false
@@ -17,18 +18,21 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private var isTransitioningTrack = false
     private var lastRecordedPlaySongId: String?
     private var activeSongPlayStartTime: Date?
+    private var activeLoadToken = UUID()
+    private var hasHandedOffWebStreamToNative = false
 
     // Live Deciphered Stream URL (Used by DownloadManager for instant downloads)
     var currentStreamURL: URL?
-    var currentStreamUserAgent: String = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+    var currentStreamUserAgent: String = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
+    private let webUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
 
     // Playback State & Spotify-style Queue
     var queue: [Song] = []              // Main context queue
     var upNextQueue: [Song] = []        // Priority user-added queue ("Play Next" / "Add to Queue")
-    var playedHistory: [Song] = []      // Back-skip history (essential for Shuffle/Smart Shuffle)
+    var playedHistory: [Song] = []      // Back-skip history
     var currentIndex: Int = 0
     var currentSong: Song?
-    var currentContextName: String = "ArchiveTune"
+    var currentContextName: String = "Freqa"
     var isPlaying = false
     var currentTime: Double = 0.0
     var duration: Double = 0.0
@@ -61,7 +65,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
     }
 
-    // FIXED: Uses safe little-endian byte serialization (eliminates `let` inout compiler error)
+    // Safe little-endian silent WAV generator for transition keep-alive
     private func setupSilentKeepAlivePlayer() {
         let sampleRate: Int32 = 8000
         let numSamples = Int(sampleRate)
@@ -97,7 +101,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
         silentKeepAlivePlayer = try? AVAudioPlayer(data: wavData, fileTypeHint: AVFileType.wav.rawValue)
         silentKeepAlivePlayer?.numberOfLoops = -1
-        silentKeepAlivePlayer?.volume = 0.01
+        silentKeepAlivePlayer?.volume = 0.005
         silentKeepAlivePlayer?.prepareToPlay()
     }
 
@@ -108,6 +112,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         NotificationCenter.default.addObserver(self, selector: #selector(handleEnteringBackground), name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleEnteringBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleAudioInterruption), name: AVAudioSession.interruptionNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleRouteChange), name: AVAudioSession.routeChangeNotification, object: nil)
     }
 
     private func ensureWebViewAttached() {
@@ -126,11 +131,28 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     @objc private func handleEnteringBackground() {
         guard isPlaying else { return }
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
         try? AVAudioSession.sharedInstance().setActive(true)
+
+        if usingNativePlayer {
+            // Native AVPlayer continues reliably in background — ensure rate stays active
+            avPlayer?.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+            if avPlayer?.timeControlStatus != .playing {
+                avPlayer?.play()
+                avPlayer?.rate = AudioSettingsManager.shared.playbackSpeed
+            }
+            return
+        }
+
+        // If still on WebView fallback, try immediate handoff to native AVPlayer if stream URL is ready
+        if let streamURL = currentStreamURL, !hasHandedOffWebStreamToNative {
+            handoffWebStreamToNativeAVPlayer(streamURL: streamURL, seekTime: currentTime)
+            return
+        }
+
         if silentKeepAlivePlayer?.isPlaying == false {
             silentKeepAlivePlayer?.play()
         }
-
         if backgroundTask == .invalid {
             backgroundTask = UIApplication.shared.beginBackgroundTask { [weak self] in
                 if let task = self?.backgroundTask, task != .invalid {
@@ -139,19 +161,15 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 }
             }
         }
+    }
 
-        let delays: [Double] = [0.05, 0.25, 0.5, 0.9, 1.5]
-        for delay in delays {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self = self, self.isPlaying else { return }
-                if self.usingNativePlayer {
-                    self.avPlayer?.play()
-                    self.avPlayer?.rate = AudioSettingsManager.shared.playbackSpeed
-                } else {
-                    let speed = AudioSettingsManager.shared.playbackSpeed
-                    self.webView.evaluateJavaScript("let v = document.querySelector('video'); if (v && v.paused) { v.playbackRate = \(speed); v.play(); }", completionHandler: nil)
-                }
-            }
+    @objc private func handleRouteChange(_ notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else { return }
+        if reason == .oldDeviceUnavailable && isPlaying {
+            // Pause when headphones are unplugged (standard iOS behavior)
+            DispatchQueue.main.async { self.pause() }
         }
     }
 
@@ -192,8 +210,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         Object.defineProperty(document, 'webkitVisibilityState', { get: function() { return 'visible'; }, configurable: true });
         window.addEventListener('visibilitychange', function(e) { e.stopImmediatePropagation(); }, true);
         window.addEventListener('webkitvisibilitychange', function(e) { e.stopImmediatePropagation(); }, true);
-        window.addEventListener('pagehide', function(e) { e.stopImmediatePropagation(); }, true);
-        window.addEventListener('blur', function(e) { e.stopImmediatePropagation(); }, true);
         """
         config.userContentController.addUserScript(WKUserScript(source: preloadJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
 
@@ -240,13 +256,13 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                     window.webkit.messageHandlers.timeObserver.postMessage("TRACK_ENDED");
                 }
             }
-        }, 120);
+        }, 150);
         """
         config.userContentController.addUserScript(WKUserScript(source: monitorJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
 
         webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
         webView.navigationDelegate = self
-        webView.customUserAgent = currentStreamUserAgent
+        webView.customUserAgent = webUserAgent
         ensureWebViewAttached()
     }
 
@@ -286,9 +302,12 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     func play(song: Song, inQueue newQueue: [Song]? = nil, contextName: String? = nil, recordPrevious: Bool = true) {
         ensureWebViewAttached()
         setupAudioSession()
-        silentKeepAlivePlayer?.play()
         fadeTimer?.invalidate()
         isTransitioningTrack = false
+        hasHandedOffWebStreamToNative = false
+
+        let loadToken = UUID()
+        activeLoadToken = loadToken
 
         if recordPrevious, let prev = currentSong, prev.id != song.id {
             finalizeListeningRecord(for: prev)
@@ -321,6 +340,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         lastRecordedPlaySongId = nil
 
         avPlayer?.pause()
+        webView.load(URLRequest(url: URL(string: "about:blank")!))
         updateNowPlayingInfo(song: song)
         sendDiscordRichPresence(song: song)
         NotificationCenter.default.post(name: .nowPlayingUpdated, object: song)
@@ -329,15 +349,138 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
         // 1. Instant Offline Local File Playback (Downloaded or Local Import)
         if let localURL = DownloadManager.shared.localFileURL(for: song.id) {
-            webView.load(URLRequest(url: URL(string: "about:blank")!))
-            startNativeAVPlayer(with: localURL)
+            startNativeAVPlayer(with: localURL, headers: nil, startAt: 0, fallbackSong: nil, loadToken: loadToken)
             return
         }
 
-        // 2. Instant Mobile Web Stream
+        // 2. PRIMARY ONLINE ENGINE: Resolve direct native audio/HLS stream via YouTube iOS InnerTube API.
+        // Plays 100% natively in AVPlayer so background & lock-screen playback NEVER pauses on iOS!
+        resolveNativeStreamURL(for: song) { [weak self] resolvedURL, headers in
+            guard let self = self, self.activeLoadToken == loadToken else { return }
+            if let streamURL = resolvedURL {
+                self.currentStreamURL = streamURL
+                if let ua = headers["User-Agent"] {
+                    self.currentStreamUserAgent = ua
+                }
+                NotificationCenter.default.post(name: .streamURLResolved, object: streamURL)
+                self.startNativeAVPlayer(with: streamURL, headers: headers, startAt: 0, fallbackSong: song, loadToken: loadToken)
+            } else {
+                // 3. Fallback: Load in hidden WKWebView, then immediately hand off direct stream URL to AVPlayer
+                self.startWebViewFallback(for: song, loadToken: loadToken)
+            }
+        }
+    }
+
+    private func resolveNativeStreamURL(for song: Song, completion: @escaping (URL?, [String: String]) -> Void) {
+        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
+            DispatchQueue.main.async { completion(nil, [:]) }
+            return
+        }
+
+        let iosUA = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(iosUA, forHTTPHeaderField: "User-Agent")
+
+        let payload: [String: Any] = [
+            "videoId": song.id,
+            "context": [
+                "client": [
+                    "clientName": "IOS",
+                    "clientVersion": "19.45.4",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "17.5.1.21F90",
+                    "hl": "en",
+                    "gl": "US"
+                ]
+            ],
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            guard let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let streamingData = json["streamingData"] as? [String: Any] else {
+                DispatchQueue.main.async { completion(nil, [:]) }
+                return
+            }
+
+            let headers = ["User-Agent": iosUA]
+            let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] ?? []
+            let muxed = streamingData["formats"] as? [[String: Any]] ?? []
+            let allFormats = adaptive + muxed
+
+            // Respect user's Audio Quality / Data Saver preference
+            let quality = AudioSettingsManager.shared.audioQuality
+            let preferredItags: [Int]
+            if quality == "Low" {
+                preferredItags = [139, 140, 18]
+            } else if quality == "Normal" {
+                preferredItags = [140, 18, 139]
+            } else {
+                preferredItags = [141, 140, 18]
+            }
+
+            for itag in preferredItags {
+                if let match = allFormats.first(where: { ($0["itag"] as? Int) == itag }),
+                   let urlStr = match["url"] as? String,
+                   let streamURL = URL(string: urlStr) {
+                    DispatchQueue.main.async { completion(streamURL, headers) }
+                    return
+                }
+            }
+
+            // Fallback to native HLS manifest (AVPlayer supports HLS natively in background!)
+            if let hlsStr = streamingData["hlsManifestUrl"] as? String,
+               let hlsURL = URL(string: hlsStr) {
+                DispatchQueue.main.async { completion(hlsURL, headers) }
+                return
+            }
+
+            DispatchQueue.main.async { completion(nil, [:]) }
+        }.resume()
+    }
+
+    private func startWebViewFallback(for song: Song, loadToken: UUID) {
+        guard activeLoadToken == loadToken else { return }
         usingNativePlayer = false
+        currentStreamUserAgent = webUserAgent
+        silentKeepAlivePlayer?.play()
         if let url = URL(string: "https://m.youtube.com/watch?v=\(song.id)") {
             webView.load(URLRequest(url: url))
+        }
+    }
+
+    private func handoffWebStreamToNativeAVPlayer(streamURL: URL, seekTime: Double) {
+        guard !usingNativePlayer, !hasHandedOffWebStreamToNative else { return }
+        hasHandedOffWebStreamToNative = true
+        let token = activeLoadToken
+
+        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self = self, self.activeLoadToken == token else { return }
+            var headers: [String: String] = [
+                "User-Agent": self.webUserAgent,
+                "Origin": "https://m.youtube.com",
+                "Referer": "https://m.youtube.com/"
+            ]
+            let ytCookies = cookies.filter { $0.domain.contains("youtube.com") || $0.domain.contains("googlevideo.com") }
+            if !ytCookies.isEmpty {
+                headers["Cookie"] = ytCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+            }
+            DispatchQueue.main.async {
+                guard self.activeLoadToken == token else { return }
+                // Stop WebView playback cleanly before native AVPlayer takes over
+                self.webView.evaluateJavaScript("let v = document.querySelector('video'); if(v) { v.pause(); v.muted = true; }", completionHandler: nil)
+                self.webView.load(URLRequest(url: URL(string: "about:blank")!))
+                self.silentKeepAlivePlayer?.pause()
+                self.startNativeAVPlayer(with: streamURL, headers: headers, startAt: seekTime, fallbackSong: nil, loadToken: token)
+            }
         }
     }
 
@@ -393,26 +536,57 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
     }
 
-    private func startNativeAVPlayer(with url: URL) {
+    private func startNativeAVPlayer(with url: URL, headers: [String: String]?, startAt: Double, fallbackSong: Song?, loadToken: UUID) {
+        guard activeLoadToken == loadToken else { return }
         usingNativePlayer = true
+        silentKeepAlivePlayer?.pause()
+
         if let token = timeObserverToken {
             avPlayer?.removeTimeObserver(token)
             timeObserverToken = nil
         }
+        playerItemStatusObserver?.invalidate()
+        playerItemStatusObserver = nil
 
-        let playerItem = AVPlayerItem(url: url)
+        let asset: AVURLAsset
+        if let headers = headers, !headers.isEmpty {
+            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        } else {
+            asset = AVURLAsset(url: url)
+        }
+
+        let playerItem = AVPlayerItem(asset: asset)
+        playerItem.preferredForwardBufferDuration = 12.0
+
+        // Automatic fallback to WebView if native stream URL returns HTTP 403/error
+        playerItemStatusObserver = playerItem.observe(\.status, options: [.new]) { [weak self] item, _ in
+            guard let self = self, self.activeLoadToken == loadToken else { return }
+            if item.status == .failed, let fbSong = fallbackSong {
+                DispatchQueue.main.async {
+                    self.startWebViewFallback(for: fbSong, loadToken: loadToken)
+                }
+            }
+        }
+
         avPlayer = AVPlayer(playerItem: playerItem)
         avPlayer?.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
-        avPlayer?.automaticallyWaitsToMinimizeStalling = false
+        avPlayer?.automaticallyWaitsToMinimizeStalling = true
 
         let crossfade = AudioSettingsManager.shared.crossfadeSeconds
         let targetVolume = targetPlaybackVolume()
-        avPlayer?.volume = crossfade > 0 ? 0.05 : targetVolume
-        avPlayer?.play()
-        avPlayer?.rate = AudioSettingsManager.shared.playbackSpeed
+        avPlayer?.volume = (crossfade > 0 && startAt == 0) ? 0.05 : targetVolume
 
-        if crossfade > 0 {
-            rampVolume(from: 0.05, to: targetVolume, duration: min(crossfade * 0.5, 3.0))
+        if startAt > 0.5 {
+            let cm = CMTime(seconds: startAt, preferredTimescale: 600)
+            avPlayer?.seek(to: cm)
+        }
+
+        if isPlaying {
+            avPlayer?.play()
+            avPlayer?.rate = AudioSettingsManager.shared.playbackSpeed
+            if crossfade > 0 && startAt == 0 {
+                rampVolume(from: 0.05, to: targetVolume, duration: min(crossfade * 0.5, 3.0))
+            }
         }
 
         let interval = CMTime(seconds: 0.1, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
@@ -431,7 +605,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         self.currentTime = cTime
         self.duration = dur
 
-        // Record play after 15 seconds of listening so stats update even without skipping
         if cTime >= 15.0, let song = currentSong, lastRecordedPlaySongId != song.id {
             lastRecordedPlaySongId = song.id
             LibraryStore.shared.recordPlay(song: song, listenedSeconds: dur > 0 ? dur : 180.0)
@@ -446,7 +619,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? Double(AudioSettingsManager.shared.playbackSpeed) : 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
 
-        // Crossfade early transition check
         let crossfade = AudioSettingsManager.shared.crossfadeSeconds
         if crossfade > 0.5,
            dur > crossfade + 3.0,
@@ -545,7 +717,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     }
 
     @objc func skipNext() {
-        // 1. Always play priority Up Next queue first (like Spotify)
         if !upNextQueue.isEmpty {
             let nextPriority = upNextQueue.removeFirst()
             play(song: nextPriority)
@@ -573,7 +744,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             currentIndex = 0
             play(song: queue[currentIndex])
         } else if AudioSettingsManager.shared.isAutoplayEnabled, let seedSong = currentSong {
-            // Spotify Autoplay: fetch similar songs automatically when queue ends
             YouTubeManager.shared.fetchRelatedSongs(for: seedSong) { [weak self] related in
                 guard let self = self else { return }
                 let existingIds = Set(self.queue.map { $0.id })
@@ -628,13 +798,14 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     func resume() {
         isPlaying = true
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
         try? AVAudioSession.sharedInstance().setActive(true)
-        silentKeepAlivePlayer?.play()
         let speed = AudioSettingsManager.shared.playbackSpeed
         if usingNativePlayer {
             avPlayer?.play()
             avPlayer?.rate = speed
         } else {
+            silentKeepAlivePlayer?.play()
             webView.evaluateJavaScript("let v = document.querySelector('video'); if(v) { v.playbackRate = \(speed); v.play(); }", completionHandler: nil)
         }
         var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [String: Any]()
@@ -657,7 +828,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
     }
 
-    /// Cycles Spotify-style: Off -> Shuffle -> Smart Shuffle (adds recommended tracks)
     func toggleShuffle() {
         let nextRaw = (shuffleMode.rawValue + 1) % 3
         shuffleMode = ShuffleMode(rawValue: nextRaw) ?? .off
@@ -723,16 +893,21 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
 
         if let data = message.body as? [String: Any] {
+            let cTime = data["currentTime"] as? Double ?? 0
+            let dur = data["duration"] as? Double ?? 0
+
             if let streamUrlStr = data["streamUrl"] as? String,
                !streamUrlStr.isEmpty,
                let url = URL(string: streamUrlStr),
                self.currentStreamURL != url {
                 self.currentStreamURL = url
                 NotificationCenter.default.post(name: .streamURLResolved, object: url)
+                // Immediately hand off WebView stream to native AVPlayer for rock-solid background playback
+                handoffWebStreamToNativeAVPlayer(streamURL: url, seekTime: cTime)
+                return
             }
 
-            if let cTime = data["currentTime"] as? Double,
-               let dur = data["duration"] as? Double, dur > 0 {
+            if dur > 0 {
                 handleProgressTick(currentTime: cTime, duration: dur)
             }
         }
@@ -751,13 +926,13 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         let embed: [String: Any] = [
             "title": "🎧 Now Playing: \(song.title)",
             "description": "**Artist:** \(song.artist)\n[Listen on YouTube Music](https://music.youtube.com/watch?v=\(song.id))",
-            "color": 1947988, // Spotify green
+            "color": 1947988,
             "thumbnail": ["url": song.coverUrl ?? ""],
-            "footer": ["text": "ArchiveTune iOS • Rich Presence"]
+            "footer": ["text": "Freqa iOS • Rich Presence"]
         ]
 
         let payload: [String: Any] = [
-            "username": "ArchiveTune Status",
+            "username": "Freqa Status",
             "embeds": [embed]
         ]
 

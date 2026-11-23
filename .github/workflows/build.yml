@@ -1,4 +1,4 @@
-name: Build iOS IPA
+name: Build Freqa iOS IPA
 
 on:
   push:
@@ -22,8 +22,8 @@ jobs:
     - name: Build Unsigned IPA
       run: |
         set -euo pipefail
-        xcodebuild -project ArchiveTune.xcodeproj \
-          -scheme ArchiveTune \
+        xcodebuild -project Freqa.xcodeproj \
+          -scheme Freqa \
           -configuration Release \
           -sdk iphoneos \
           -destination 'generic/platform=iOS' \
@@ -33,14 +33,13 @@ jobs:
           CODE_SIGNING_ALLOWED=NO \
           -derivedDataPath build
 
-        # Package the raw app into an installable IPA
-        rm -rf Payload ArchiveTune.ipa
+        rm -rf Payload Freqa.ipa
         mkdir -p Payload
-        cp -r build/Build/Products/Release-iphoneos/ArchiveTune.app Payload/
-        zip -qr ArchiveTune.ipa Payload
+        cp -r build/Build/Products/Release-iphoneos/Freqa.app Payload/
+        zip -qr Freqa.ipa Payload
 
     - name: Upload IPA
       uses: actions/upload-artifact@v4
       with:
-        name: ArchiveTune-IPA
-        path: ArchiveTune.ipa
+        name: Freqa-IPA
+        path: Freqa.ipa

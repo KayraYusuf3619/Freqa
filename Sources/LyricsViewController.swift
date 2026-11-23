@@ -244,7 +244,7 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
                 .font: UIFont.systemFont(ofSize: 20, weight: .bold),
                 .foregroundColor: UIColor.spotifyGreen
             ]
-            "ArchiveTune iOS".draw(at: CGPoint(x: 48, y: 825), withAttributes: brandAttr)
+            "Freqa iOS".draw(at: CGPoint(x: 48, y: 825), withAttributes: brandAttr)
         }
     }
 
