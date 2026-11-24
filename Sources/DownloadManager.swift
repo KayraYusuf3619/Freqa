@@ -1,10 +1,10 @@
 import Foundation
 import WebKit
+import UIKit
 
 class DownloadManager: NSObject, URLSessionDownloadDelegate {
     static let shared = DownloadManager()
 
-    private let fileManager = FileManager.default
     private let registryKey = "OfflineSongsRegistry"
     private var cachedSongs: [Song] = []
     private var downloadedIdSet: Set<String> = []
@@ -30,7 +30,62 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
     }
 
     private func getDocumentsDirectory() -> URL {
-        return fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    private func offlineArtworkDirectory() -> URL {
+        let dir = getDocumentsDirectory().appendingPathComponent("OfflineArtwork", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private func offlineLyricsDirectory() -> URL {
+        let dir = getDocumentsDirectory().appendingPathComponent("OfflineLyrics", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    // MARK: - Offline Artwork & Lyrics Storage
+    func localArtworkImage(for songId: String) -> UIImage? {
+        let url = offlineArtworkDirectory().appendingPathComponent("\(songId).jpg")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return UIImage(data: data)
+    }
+
+    func localLyrics(for songId: String) -> [LyricLine]? {
+        let url = offlineLyricsDirectory().appendingPathComponent("\(songId).json")
+        guard let data = try? Data(contentsOf: url),
+              let lines = try? JSONDecoder().decode([LyricLine].self, from: data),
+              !lines.isEmpty else { return nil }
+        return lines
+    }
+
+    func saveOfflineLyrics(_ lines: [LyricLine], for songId: String) {
+        guard !lines.isEmpty else { return }
+        let url = offlineLyricsDirectory().appendingPathComponent("\(songId).json")
+        if let data = try? JSONEncoder().encode(lines) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    private func cacheOfflineMetadata(for song: Song) {
+        // 1. Automatically save album cover artwork offline
+        let artURL = offlineArtworkDirectory().appendingPathComponent("\(song.id).jpg")
+        ImageLoader.shared.fetchImage(song: song, size: 600) { image in
+            if let image = image, let jpeg = image.jpegData(compressionQuality: 0.85) {
+                try? jpeg.write(to: artURL, options: .atomic)
+            }
+        }
+
+        // 2. Automatically fetch and save synced lyrics offline
+        YouTubeManager.shared.fetchLyrics(song: song, provider: "LRCLIB") { [weak self] lines in
+            guard lines.count > 1 else { return }
+            self?.saveOfflineLyrics(lines, for: song.id)
+        }
     }
 
     private func reloadCacheFromDisk() {
@@ -42,11 +97,10 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
             downloadedIdSet = []
             return
         }
-        // Keep only entries whose backing file still exists and is valid
         let validSongs = songs.filter { song in
             guard let path = song.localFilePath else { return false }
             let fileURL = getDocumentsDirectory().appendingPathComponent(path)
-            if let attrs = try? fileManager.attributesOfItem(atPath: fileURL.path),
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
                let size = attrs[.size] as? UInt64, size > 15_000 {
                 return true
             }
@@ -56,7 +110,7 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         downloadedIdSet = Set(validSongs.map { $0.id })
     }
 
-    // MARK: - Database Functions (Fast In-Memory Cache)
+    // MARK: - Database Functions
     func getDownloadedSongs() -> [Song] {
         cacheLock.lock()
         defer { cacheLock.unlock() }
@@ -87,7 +141,7 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
 
         guard let path = song?.localFilePath else { return nil }
         let fileURL = getDocumentsDirectory().appendingPathComponent(path)
-        return fileManager.fileExists(atPath: fileURL.path) ? fileURL : nil
+        return FileManager.default.fileExists(atPath: fileURL.path) ? fileURL : nil
     }
 
     func totalDownloadsSizeFormatted() -> String {
@@ -96,7 +150,7 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         for song in songs {
             if let path = song.localFilePath {
                 let url = getDocumentsDirectory().appendingPathComponent(path)
-                if let attrs = try? fileManager.attributesOfItem(atPath: url.path),
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
                    let size = attrs[.size] as? UInt64 {
                     totalBytes += size
                 }
@@ -125,14 +179,12 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         activeDownloadSongIds.insert(song.id)
         NotificationCenter.default.post(name: .downloadStarted, object: song.id)
 
-        // 1. If the song is currently playing and its deciphered stream URL is ready, download immediately
         if HiddenPlayerManager.shared.currentSong?.id == song.id,
            let liveStreamURL = HiddenPlayerManager.shared.currentStreamURL {
             startDownloadTask(for: song, streamURL: liveStreamURL)
             return
         }
 
-        // 2. If the song is currently playing and loading, wait briefly for StreamURLResolved
         if HiddenPlayerManager.shared.currentSong?.id == song.id {
             pendingSongWaitingForStream = song
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self] in
@@ -146,7 +198,6 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
                 }
             }
         } else {
-            // 3. Downloading a non-playing track (e.g. from playlist or context menu)
             resolveFallbackStream(for: song)
         }
     }
@@ -280,10 +331,10 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         let destinationURL = getDocumentsDirectory().appendingPathComponent(fileName)
 
         do {
-            if fileManager.fileExists(atPath: destinationURL.path) {
-                try fileManager.removeItem(at: destinationURL)
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                try FileManager.default.removeItem(at: destinationURL)
             }
-            try fileManager.moveItem(at: location, to: destinationURL)
+            try FileManager.default.moveItem(at: location, to: destinationURL)
 
             song.isDownloaded = true
             song.localFilePath = fileName
@@ -293,6 +344,9 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
             currentSongs.removeAll { $0.id == song.id }
             currentSongs.insert(song, at: 0)
             saveRegistry(currentSongs)
+
+            // Automatically save album artwork & synced lyrics to device for offline use
+            cacheOfflineMetadata(for: song)
 
             onDownloadComplete?(song)
             NotificationCenter.default.post(name: .downloadCompleted, object: song)
@@ -312,8 +366,9 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         var songs = getDownloadedSongs()
         if let index = songs.firstIndex(where: { $0.id == song.id }) {
             let fileName = songs[index].localFilePath ?? "\(song.id).m4a"
-            let fileUrl = getDocumentsDirectory().appendingPathComponent(fileName)
-            try? fileManager.removeItem(at: fileUrl)
+            try? FileManager.default.removeItem(at: getDocumentsDirectory().appendingPathComponent(fileName))
+            try? FileManager.default.removeItem(at: offlineArtworkDirectory().appendingPathComponent("\(song.id).jpg"))
+            try? FileManager.default.removeItem(at: offlineLyricsDirectory().appendingPathComponent("\(song.id).json"))
             songs.remove(at: index)
             saveRegistry(songs)
             NotificationCenter.default.post(name: .downloadCompleted, object: nil)
@@ -324,8 +379,9 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         let songs = getDownloadedSongs()
         for song in songs {
             let fileName = song.localFilePath ?? "\(song.id).m4a"
-            let fileUrl = getDocumentsDirectory().appendingPathComponent(fileName)
-            try? fileManager.removeItem(at: fileUrl)
+            try? FileManager.default.removeItem(at: getDocumentsDirectory().appendingPathComponent(fileName))
+            try? FileManager.default.removeItem(at: offlineArtworkDirectory().appendingPathComponent("\(song.id).jpg"))
+            try? FileManager.default.removeItem(at: offlineLyricsDirectory().appendingPathComponent("\(song.id).json"))
         }
         saveRegistry([])
         NotificationCenter.default.post(name: .downloadCompleted, object: nil)

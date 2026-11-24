@@ -1,7 +1,7 @@
 import UIKit
 
-/// Spotify-style Queue Manager ("Now Playing", "Next in Queue", "Next From...")
-/// Supports drag-to-reorder, swipe-to-delete, clear queue, and tap-to-jump.
+/// Queue Manager with album artwork on the left and Spotify-style always-available
+/// drag handles (≡) on the right for BOTH "Next in Queue" and "Next From" sections.
 class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDataSource {
 
     private let tableView = UITableView(frame: .zero, style: .insetGrouped)
@@ -17,7 +17,11 @@ class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDat
         tableView.translatesAutoresizingMaskIntoConstraints = false
         tableView.delegate = self
         tableView.dataSource = self
-        tableView.isEditing = false
+        tableView.register(SongRowCell.self, forCellReuseIdentifier: SongRowCell.reuseId)
+        tableView.rowHeight = 64
+        // Always show right-side 3-line reorder grip handles (≡) without red delete circles
+        tableView.isEditing = true
+        tableView.allowsSelectionDuringEditing = true
         view.addSubview(tableView)
 
         NSLayoutConstraint.activate([
@@ -36,19 +40,13 @@ class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDat
     }
 
     private func updateRightBarButtons() {
-        let editBtn = UIBarButtonItem(title: tableView.isEditing ? "Done" : "Reorder", style: .plain, target: self, action: #selector(toggleEditing))
         let clearBtn = UIBarButtonItem(title: "Clear", style: .plain, target: self, action: #selector(clearQueueTapped))
         clearBtn.tintColor = .systemRed
         clearBtn.isEnabled = !HiddenPlayerManager.shared.upNextQueue.isEmpty
-        navigationItem.rightBarButtonItems = [editBtn, clearBtn]
+        navigationItem.rightBarButtonItem = clearBtn
     }
 
     @objc private func closeTapped() { dismiss(animated: true) }
-
-    @objc private func toggleEditing() {
-        tableView.setEditing(!tableView.isEditing, animated: true)
-        updateRightBarButtons()
-    }
 
     @objc private func clearQueueTapped() {
         HiddenPlayerManager.shared.clearUpNextQueue()
@@ -88,77 +86,89 @@ class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDat
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: "QueueCell") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "QueueCell")
-        cell.accessoryType = .none
-        cell.selectionStyle = .default
-        cell.textLabel?.textColor = .label
-        cell.detailTextLabel?.textColor = .secondaryLabel
-
         switch indexPath.section {
         case 0:
+            let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
             if let song = HiddenPlayerManager.shared.currentSong {
-                cell.textLabel?.text = song.title
-                cell.textLabel?.textColor = .spotifyGreen
-                cell.textLabel?.font = .systemFont(ofSize: 15, weight: .bold)
-                cell.detailTextLabel?.text = song.artist
-                cell.imageView?.image = UIImage(systemName: "waveform")
-                cell.imageView?.tintColor = .spotifyGreen
+                cell.configure(with: song, isNowPlaying: true, showMoreButton: false)
                 cell.selectionStyle = .none
             }
+            return cell
+
         case 1:
+            let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
             let song = HiddenPlayerManager.shared.upNextQueue[indexPath.row]
-            cell.textLabel?.text = song.title
-            cell.textLabel?.font = .systemFont(ofSize: 15, weight: .medium)
-            cell.detailTextLabel?.text = song.artist
-            cell.imageView?.image = UIImage(systemName: "text.line.first.and.arrowtriangle.forward")
-            cell.imageView?.tintColor = .label
+            cell.configure(with: song, isNowPlaying: false, showMoreButton: false)
+            return cell
+
         default:
             let upcoming = upcomingContextSongs
             if upcoming.isEmpty {
+                let cell = tableView.dequeueReusableCell(withIdentifier: "EmptyQueueCell") ?? UITableViewCell(style: .default, reuseIdentifier: "EmptyQueueCell")
                 cell.textLabel?.text = AudioSettingsManager.shared.isAutoplayEnabled ? "Autoplay will queue similar tracks" : "End of queue"
                 cell.textLabel?.textColor = .secondaryLabel
-                cell.detailTextLabel?.text = nil
                 cell.imageView?.image = UIImage(systemName: "infinity")
                 cell.imageView?.tintColor = .secondaryLabel
                 cell.selectionStyle = .none
-            } else {
-                let song = upcoming[indexPath.row]
-                cell.textLabel?.text = song.title
-                cell.textLabel?.font = .systemFont(ofSize: 15, weight: .regular)
-                cell.detailTextLabel?.text = song.artist
-                cell.imageView?.image = UIImage(systemName: "music.note")
-                cell.imageView?.tintColor = .secondaryLabel
+                return cell
             }
+            let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
+            let song = upcoming[indexPath.row]
+            cell.configure(with: song, isNowPlaying: false, showMoreButton: false)
+            return cell
         }
-        return cell
+    }
+
+    // Hide red delete circles while keeping the right-side ≡ drag handles visible
+    func tableView(_ tableView: UITableView, editingStyleForRowAt indexPath: IndexPath) -> UITableViewCell.EditingStyle {
+        return .none
+    }
+
+    func tableView(_ tableView: UITableView, shouldIndentWhileEditingRowAt indexPath: IndexPath) -> Bool {
+        return false
     }
 
     func tableView(_ tableView: UITableView, canEditRowAt indexPath: IndexPath) -> Bool {
-        return indexPath.section == 1
+        if indexPath.section == 1 { return true }
+        if indexPath.section == 2 { return !upcomingContextSongs.isEmpty }
+        return false
     }
 
     func tableView(_ tableView: UITableView, canMoveRowAt indexPath: IndexPath) -> Bool {
-        return indexPath.section == 1
+        if indexPath.section == 1 { return true }
+        if indexPath.section == 2 { return !upcomingContextSongs.isEmpty }
+        return false
     }
 
     func tableView(_ tableView: UITableView, targetIndexPathForMoveFromRowAt sourceIndexPath: IndexPath, toProposedIndexPath proposedDestinationIndexPath: IndexPath) -> IndexPath {
-        if proposedDestinationIndexPath.section != 1 {
+        if proposedDestinationIndexPath.section != sourceIndexPath.section {
             return sourceIndexPath
         }
         return proposedDestinationIndexPath
     }
 
     func tableView(_ tableView: UITableView, moveRowAt sourceIndexPath: IndexPath, to destinationIndexPath: IndexPath) {
-        if sourceIndexPath.section == 1 && destinationIndexPath.section == 1 {
+        guard sourceIndexPath.section == destinationIndexPath.section else { return }
+        if sourceIndexPath.section == 1 {
             HiddenPlayerManager.shared.moveInUpNext(from: sourceIndexPath.row, to: destinationIndexPath.row)
+        } else if sourceIndexPath.section == 2 {
+            HiddenPlayerManager.shared.moveInContextQueue(fromOffset: sourceIndexPath.row, toOffset: destinationIndexPath.row)
         }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
-    func tableView(_ tableView: UITableView, commit editingStyle: UITableViewCell.EditingStyle, forRowAt indexPath: IndexPath) {
-        if indexPath.section == 1 && editingStyle == .delete {
-            HiddenPlayerManager.shared.removeFromUpNext(at: indexPath.row)
-            reloadQueue()
+    func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        guard indexPath.section == 1 || (indexPath.section == 2 && !upcomingContextSongs.isEmpty) else { return nil }
+        let remove = UIContextualAction(style: .destructive, title: "Remove") { [weak self] _, _, done in
+            if indexPath.section == 1 {
+                HiddenPlayerManager.shared.removeFromUpNext(at: indexPath.row)
+            } else {
+                HiddenPlayerManager.shared.removeFromContextQueue(atOffset: indexPath.row)
+            }
+            self?.reloadQueue()
+            done(true)
         }
+        return UISwipeActionsConfiguration(actions: [remove])
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {

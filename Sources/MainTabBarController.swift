@@ -10,13 +10,20 @@ class MainTabBarController: UITabBarController {
     let playPauseButton = UIButton(type: .system)
     let progressView = UIProgressView(progressViewStyle: .bar)
 
+    // No / Low Connection Floating Banner
+    private let connectionBanner = UIView()
+    private let connectionIcon = UIImageView()
+    private let connectionLabel = UILabel()
+
     var currentPlayingSong: Song?
 
     override func viewDidLoad() {
         super.viewDidLoad()
         setupTabs()
         setupGlobalPlayerBar()
+        setupConnectionBanner()
         setupObservers()
+        updateConnectionBanner()
     }
 
     deinit {
@@ -44,6 +51,76 @@ class MainTabBarController: UITabBarController {
         tabBar.tintColor = .spotifyGreen
     }
 
+    private func setupConnectionBanner() {
+        connectionBanner.translatesAutoresizingMaskIntoConstraints = false
+        connectionBanner.layer.cornerRadius = 16
+        connectionBanner.layer.cornerCurve = .continuous
+        connectionBanner.isHidden = true
+        connectionBanner.alpha = 0
+        view.addSubview(connectionBanner)
+
+        connectionIcon.translatesAutoresizingMaskIntoConstraints = false
+        connectionIcon.tintColor = .white
+        connectionIcon.contentMode = .scaleAspectFit
+
+        connectionLabel.translatesAutoresizingMaskIntoConstraints = false
+        connectionLabel.font = .systemFont(ofSize: 12, weight: .bold)
+        connectionLabel.textColor = .white
+
+        let stack = UIStackView(arrangedSubviews: [connectionIcon, connectionLabel])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .horizontal
+        stack.spacing = 6
+        stack.alignment = .center
+        connectionBanner.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            connectionBanner.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            connectionBanner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            connectionBanner.heightAnchor.constraint(equalToConstant: 32),
+
+            connectionIcon.widthAnchor.constraint(equalToConstant: 15),
+            connectionIcon.heightAnchor.constraint(equalToConstant: 15),
+
+            stack.leadingAnchor.constraint(equalTo: connectionBanner.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: connectionBanner.trailingAnchor, constant: -14),
+            stack.centerYAnchor.constraint(equalTo: connectionBanner.centerYAnchor)
+        ])
+    }
+
+    @objc private func updateConnectionBanner() {
+        let status = NetworkMonitor.shared.currentStatus
+        switch status {
+        case .offline:
+            connectionBanner.backgroundColor = UIColor.systemRed.withAlphaComponent(0.92)
+            connectionIcon.image = UIImage(systemName: "wifi.slash")
+            connectionLabel.text = "No Internet Connection • Offline Mode"
+            showBanner(true)
+        case .constrained:
+            connectionBanner.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.92)
+            connectionIcon.image = UIImage(systemName: "antenna.radiowaves.left.and.right.slash")
+            connectionLabel.text = "Low Connection"
+            showBanner(true)
+        case .wifi, .cellular:
+            showBanner(false)
+        }
+    }
+
+    private func showBanner(_ visible: Bool) {
+        if visible {
+            connectionBanner.isHidden = false
+            UIView.animate(withDuration: 0.25) {
+                self.connectionBanner.alpha = 1.0
+            }
+        } else {
+            UIView.animate(withDuration: 0.25, animations: {
+                self.connectionBanner.alpha = 0.0
+            }) { _ in
+                self.connectionBanner.isHidden = true
+            }
+        }
+    }
+
     private func setupGlobalPlayerBar() {
         playerBar.translatesAutoresizingMaskIntoConstraints = false
         playerBar.isHidden = true
@@ -56,7 +133,6 @@ class MainTabBarController: UITabBarController {
         playerBar.contentView.addGestureRecognizer(tapGesture)
         playerBar.contentView.isUserInteractionEnabled = true
 
-        // Spotify-style swipe left/right on mini-player to skip tracks
         let swipeLeft = UISwipeGestureRecognizer(target: self, action: #selector(handleMiniSwipeLeft))
         swipeLeft.direction = .left
         playerBar.contentView.addGestureRecognizer(swipeLeft)
@@ -142,6 +218,7 @@ class MainTabBarController: UITabBarController {
         NotificationCenter.default.addObserver(self, selector: #selector(updatePlayButtonUI), name: .playbackStateChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateProgressUI), name: .timeUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateLikeButtonUI), name: .likedSongsUpdated, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(updateConnectionBanner), name: NetworkMonitor.statusChangedNotification, object: nil)
     }
 
     @objc private func handleSongChange(_ notification: Notification) {

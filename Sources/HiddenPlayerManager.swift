@@ -608,6 +608,8 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     func playNext(_ song: Song) {
         upNextQueue.removeAll { $0.id == song.id }
         upNextQueue.insert(song, at: 0)
+        preloadedSongId = nil
+        preloadNextTrackIfNeeded()
         NotificationCenter.default.post(name: .queueUpdated, object: nil)
     }
 
@@ -631,6 +633,29 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     func clearUpNextQueue() {
         upNextQueue.removeAll()
+        NotificationCenter.default.post(name: .queueUpdated, object: nil)
+    }
+
+    func moveInContextQueue(fromOffset: Int, toOffset: Int) {
+        let base = currentIndex + 1
+        let srcIdx = base + fromOffset
+        let dstIdx = base + toOffset
+        guard srcIdx >= base, srcIdx < queue.count, dstIdx >= base, dstIdx < queue.count else { return }
+        let moved = queue.remove(at: srcIdx)
+        queue.insert(moved, at: dstIdx)
+        preloadedSongId = nil
+        preloadedURL = nil
+        preloadNextTrackIfNeeded()
+        NotificationCenter.default.post(name: .queueUpdated, object: nil)
+    }
+
+    func removeFromContextQueue(atOffset offset: Int) {
+        let idx = currentIndex + 1 + offset
+        guard idx > currentIndex, idx < queue.count else { return }
+        queue.remove(at: idx)
+        preloadedSongId = nil
+        preloadedURL = nil
+        preloadNextTrackIfNeeded()
         NotificationCenter.default.post(name: .queueUpdated, object: nil)
     }
 
@@ -708,6 +733,8 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 startFadeIn(player: newPlayer, targetVolume: targetVolume, duration: fadeInDuration)
             }
         }
+        // Immediately preload next track in background for instant, gapless transitions
+        preloadNextTrackIfNeeded()
 
         let interval = CMTime(seconds: 0.1, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
         timeObserverToken = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
@@ -736,10 +763,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             LibraryStore.shared.recordPlay(song: song, listenedSeconds: dur > 0 ? dur : 180.0)
         }
 
-        // Preload next track 15 seconds before the end so transition & crossfade are instant
-        if (dur - cTime) <= 15.0 && (dur - cTime) > 2.0 {
-            preloadNextTrackIfNeeded()
-        }
+
 
         let timeData: [String: Double] = ["currentTime": cTime, "duration": dur]
         NotificationCenter.default.post(name: .timeUpdated, object: nil, userInfo: timeData)

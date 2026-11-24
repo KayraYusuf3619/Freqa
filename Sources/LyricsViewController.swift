@@ -7,7 +7,13 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
     private var currentAdjustedTime: Double = 0.0
     private var coverArtwork: UIImage?
 
+    // Interactive Share Line Selection Mode
+    private var isSelectingLinesToShare = false
+    private var selectedShareIndices: Set<Int> = []
+    private let maxShareLines = 5
+
     private let backgroundImageView = UIImageView()
+    private let ambientGlowLayer = CAGradientLayer()
     private let backgroundBlur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
 
     // Full-screen header bar
@@ -15,13 +21,18 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
     private let songTitleLabel = UILabel()
     private let songArtistLabel = UILabel()
 
-    private let providerSegment = UISegmentedControl(items: ["LRCLIB", "NetEase", "Fuzzy", "YouTube"])
     private let searchProviderButton = UIButton(type: .system)
     private let shareCardButton = UIButton(type: .system)
     private let offsetSlider = UISlider()
     private let offsetLabel = UILabel()
     private let resetOffsetButton = UIButton(type: .system)
     private var currentOffset: Double = 0.0
+
+    // Bottom floating bar shown during Share Line Selection Mode
+    private let shareBar = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterialDark))
+    private let shareCountLabel = UILabel()
+    private let shareConfirmButton = UIButton(type: .system)
+    private let shareCancelButton = UIButton(type: .system)
 
     private let tableView = UITableView()
     private let loadingIndicator = UIActivityIndicatorView(style: .large)
@@ -36,15 +47,21 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
         loadLyrics()
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        ambientGlowLayer.frame = view.bounds
+    }
+
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        // Keep the iPhone screen awake while viewing full-screen lyrics
         UIApplication.shared.isIdleTimerDisabled = true
+        startAmbientGlowAnimation()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         UIApplication.shared.isIdleTimerDisabled = false
+        ambientGlowLayer.removeAllAnimations()
     }
 
     deinit {
@@ -52,11 +69,22 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
         NotificationCenter.default.removeObserver(self)
     }
 
+    private func startAmbientGlowAnimation() {
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = 0.22
+        anim.toValue = 0.48
+        anim.duration = 4.5
+        anim.autoreverses = true
+        anim.repeatCount = .infinity
+        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        ambientGlowLayer.add(anim, forKey: "ambientPulse")
+    }
+
     private func loadCoverBackground() {
         guard let song = song else { return }
         ImageLoader.shared.fetchImage(song: song, size: 600) { [weak self] img in
             self?.coverArtwork = img
-            UIView.transition(with: self?.backgroundImageView ?? UIView(), duration: 0.4, options: .transitionCrossDissolve) {
+            UIView.transition(with: self?.backgroundImageView ?? UIView(), duration: 0.45, options: .transitionCrossDissolve) {
                 self?.backgroundImageView.image = img
             }
         }
@@ -72,6 +100,15 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
         backgroundBlur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(backgroundBlur)
 
+        ambientGlowLayer.colors = [
+            UIColor.spotifyGreen.withAlphaComponent(0.30).cgColor,
+            UIColor.clear.cgColor,
+            UIColor(hex: "1E3264").withAlphaComponent(0.35).cgColor
+        ]
+        ambientGlowLayer.startPoint = CGPoint(x: 0, y: 0)
+        ambientGlowLayer.endPoint = CGPoint(x: 1, y: 1)
+        view.layer.addSublayer(ambientGlowLayer)
+
         // Top Full-Screen Bar: Dismiss + Song Title/Artist + Search + Share
         let closeCfg = UIImage.SymbolConfiguration(pointSize: 18, weight: .bold)
         closeButton.translatesAutoresizingMaskIntoConstraints = false
@@ -82,7 +119,7 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
         closeButton.addTarget(self, action: #selector(closeLyricsTapped), for: .touchUpInside)
         view.addSubview(closeButton)
 
-        songTitleLabel.font = .systemFont(ofSize: 15, weight: .bold)
+        songTitleLabel.font = .systemFont(ofSize: 16, weight: .bold)
         songTitleLabel.textColor = .white
         songTitleLabel.text = song?.title ?? "Lyrics"
         songTitleLabel.numberOfLines = 1
@@ -115,13 +152,8 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
         shareCardButton.addTarget(self, action: #selector(shareLyricCardTapped), for: .touchUpInside)
         view.addSubview(shareCardButton)
 
-        providerSegment.translatesAutoresizingMaskIntoConstraints = false
-        providerSegment.selectedSegmentIndex = 0
-        providerSegment.addTarget(self, action: #selector(providerChanged), for: .valueChanged)
-        view.addSubview(providerSegment)
-
         offsetLabel.translatesAutoresizingMaskIntoConstraints = false
-        offsetLabel.text = "Offset: 0.0s"
+        offsetLabel.text = "Sync: 0.0s"
         offsetLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         offsetLabel.textColor = UIColor.white.withAlphaComponent(0.75)
         view.addSubview(offsetLabel)
@@ -145,16 +177,53 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
         tableView.backgroundColor = .clear
         tableView.separatorStyle = .none
         tableView.showsVerticalScrollIndicator = false
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.estimatedRowHeight = 76
         tableView.delegate = self
         tableView.dataSource = self
         tableView.register(LyricCell.self, forCellReuseIdentifier: "LyricCell")
-        tableView.contentInset = UIEdgeInsets(top: 60, left: 0, bottom: 200, right: 0)
+        tableView.contentInset = UIEdgeInsets(top: 50, left: 0, bottom: 200, right: 0)
         view.addSubview(tableView)
 
         loadingIndicator.translatesAutoresizingMaskIntoConstraints = false
         loadingIndicator.color = .white
         loadingIndicator.hidesWhenStopped = true
         view.addSubview(loadingIndicator)
+
+        // Share Selection Floating Bar
+        shareBar.translatesAutoresizingMaskIntoConstraints = false
+        shareBar.layer.cornerRadius = 18
+        shareBar.layer.cornerCurve = .continuous
+        shareBar.clipsToBounds = true
+        shareBar.isHidden = true
+        view.addSubview(shareBar)
+
+        shareCancelButton.translatesAutoresizingMaskIntoConstraints = false
+        shareCancelButton.setTitle("Cancel", for: .normal)
+        shareCancelButton.tintColor = UIColor.white.withAlphaComponent(0.8)
+        shareCancelButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        shareCancelButton.addTarget(self, action: #selector(cancelShareSelection), for: .touchUpInside)
+
+        shareCountLabel.translatesAutoresizingMaskIntoConstraints = false
+        shareCountLabel.text = "Tap lines to select (0/\(maxShareLines))"
+        shareCountLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        shareCountLabel.textColor = .white
+        shareCountLabel.textAlignment = .center
+
+        shareConfirmButton.translatesAutoresizingMaskIntoConstraints = false
+        shareConfirmButton.setTitle("  Share Card  ", for: .normal)
+        shareConfirmButton.backgroundColor = .spotifyGreen
+        shareConfirmButton.setTitleColor(.black, for: .normal)
+        shareConfirmButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .bold)
+        shareConfirmButton.layer.cornerRadius = 15
+        shareConfirmButton.addTarget(self, action: #selector(confirmShareSelectedLines), for: .touchUpInside)
+
+        let shareRow = UIStackView(arrangedSubviews: [shareCancelButton, shareCountLabel, shareConfirmButton])
+        shareRow.translatesAutoresizingMaskIntoConstraints = false
+        shareRow.axis = .horizontal
+        shareRow.alignment = .center
+        shareRow.spacing = 8
+        shareBar.contentView.addSubview(shareRow)
 
         let safeArea = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
@@ -177,17 +246,13 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
             shareCardButton.widthAnchor.constraint(equalToConstant: 36),
             shareCardButton.heightAnchor.constraint(equalToConstant: 36),
 
-            providerSegment.topAnchor.constraint(equalTo: closeButton.bottomAnchor, constant: 12),
-            providerSegment.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-            providerSegment.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-
-            offsetSlider.topAnchor.constraint(equalTo: providerSegment.bottomAnchor, constant: 10),
+            offsetSlider.topAnchor.constraint(equalTo: closeButton.bottomAnchor, constant: 12),
             offsetSlider.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             offsetSlider.trailingAnchor.constraint(equalTo: offsetLabel.leadingAnchor, constant: -10),
 
             offsetLabel.centerYAnchor.constraint(equalTo: offsetSlider.centerYAnchor),
             offsetLabel.trailingAnchor.constraint(equalTo: resetOffsetButton.leadingAnchor, constant: -8),
-            offsetLabel.widthAnchor.constraint(equalToConstant: 82),
+            offsetLabel.widthAnchor.constraint(equalToConstant: 76),
 
             resetOffsetButton.centerYAnchor.constraint(equalTo: offsetSlider.centerYAnchor),
             resetOffsetButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
@@ -198,7 +263,17 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
             tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             loadingIndicator.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            loadingIndicator.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+            loadingIndicator.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+
+            shareBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            shareBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            shareBar.bottomAnchor.constraint(equalTo: safeArea.bottomAnchor, constant: -12),
+            shareBar.heightAnchor.constraint(equalToConstant: 58),
+
+            shareRow.leadingAnchor.constraint(equalTo: shareBar.contentView.leadingAnchor, constant: 14),
+            shareRow.trailingAnchor.constraint(equalTo: shareBar.contentView.trailingAnchor, constant: -14),
+            shareRow.centerYAnchor.constraint(equalTo: shareBar.contentView.centerYAnchor),
+            shareConfirmButton.heightAnchor.constraint(equalToConstant: 34)
         ])
     }
 
@@ -216,64 +291,88 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
         self.song = newSong
         songTitleLabel.text = newSong.title
         songArtistLabel.text = newSong.artist
+        cancelShareSelection()
         loadCoverBackground()
         loadLyrics()
     }
-
-    @objc private func providerChanged() { loadLyrics() }
 
     @objc private func openLyricsSearch() {
         guard let song = song else { return }
         let searchVC = LyricsSearchViewController()
         searchVC.song = song
         searchVC.onSelectLyrics = { [weak self] selectedLines in
-            self?.lyrics = selectedLines
-            self?.currentLineIndex = -1
-            self?.tableView.reloadData()
+            guard let self = self else { return }
+            self.lyrics = selectedLines
+            self.currentLineIndex = -1
+            if DownloadManager.shared.isSongDownloaded(song.id) {
+                DownloadManager.shared.saveOfflineLyrics(selectedLines, for: song.id)
+            }
+            self.tableView.reloadData()
         }
         let nav = UINavigationController(rootViewController: searchVC)
         present(nav, animated: true)
     }
 
+    // MARK: - Interactive Lyric Line Selection for Share Card
     @objc private func shareLyricCardTapped() {
-        guard let song = song, !lyrics.isEmpty else { return }
-        let startIndex = max(0, currentLineIndex >= 0 ? currentLineIndex : 0)
-        let selectedSlice = lyrics[startIndex..<min(lyrics.count, startIndex + 4)].map { $0.text }
-        let snippet = selectedSlice.joined(separator: "\n")
+        guard !lyrics.isEmpty else { return }
+        if isSelectingLinesToShare {
+            cancelShareSelection()
+            return
+        }
+        isSelectingLinesToShare = true
+        selectedShareIndices.removeAll()
+        if currentLineIndex >= 0 && currentLineIndex < lyrics.count {
+            selectedShareIndices.insert(currentLineIndex)
+        }
+        updateShareBarUI()
+        shareBar.isHidden = false
+        shareBar.alpha = 0
+        shareBar.transform = CGAffineTransform(translationX: 0, y: 30)
+        UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.8, initialSpringVelocity: 0.6) {
+            self.shareBar.alpha = 1
+            self.shareBar.transform = .identity
+        }
+        tableView.reloadData()
+    }
 
-        let sheet = UIAlertController(title: "Share Lyrics", message: "Create a shareable lyric card or copy all lyrics.", preferredStyle: .actionSheet)
-        sheet.addAction(UIAlertAction(title: "Share Lyric Card Image", style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            let cardImage = self.renderLyricCardImage(song: song, lines: selectedSlice)
-            let activity = UIActivityViewController(activityItems: [cardImage], applicationActivities: nil)
-            if let pop = activity.popoverPresentationController {
-                pop.sourceView = self.shareCardButton
-            }
-            self.present(activity, animated: true)
-        })
-        sheet.addAction(UIAlertAction(title: "Copy Active Lines", style: .default) { [weak self] _ in
-            UIPasteboard.general.string = "\(snippet)\n— \(song.title) by \(song.artist)"
-            if let self = self { SongContextMenu.showToast("Lyrics copied", in: self) }
-        })
-        sheet.addAction(UIAlertAction(title: "Copy Full Lyrics", style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            UIPasteboard.general.string = self.lyrics.map { $0.text }.joined(separator: "\n")
-            SongContextMenu.showToast("Full lyrics copied", in: self)
-        })
-        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        if let pop = sheet.popoverPresentationController {
+    @objc private func cancelShareSelection() {
+        isSelectingLinesToShare = false
+        selectedShareIndices.removeAll()
+        shareBar.isHidden = true
+        tableView.reloadData()
+    }
+
+    private func updateShareBarUI() {
+        let count = selectedShareIndices.count
+        shareCountLabel.text = count == 0 ? "Tap lines to select (0/\(maxShareLines))" : "\(count)/\(maxShareLines) selected"
+        shareConfirmButton.isEnabled = count > 0
+        shareConfirmButton.alpha = count > 0 ? 1.0 : 0.45
+    }
+
+    @objc private func confirmShareSelectedLines() {
+        guard let song = song, !selectedShareIndices.isEmpty else { return }
+        let ordered = selectedShareIndices.sorted().compactMap { idx -> String? in
+            guard idx >= 0 && idx < lyrics.count else { return nil }
+            return lyrics[idx].text
+        }
+        let cardImage = renderLyricCardImage(song: song, lines: ordered)
+        cancelShareSelection()
+
+        let activity = UIActivityViewController(activityItems: [cardImage], applicationActivities: nil)
+        if let pop = activity.popoverPresentationController {
             pop.sourceView = shareCardButton
         }
-        present(sheet, animated: true)
+        present(activity, animated: true)
     }
 
     private func renderLyricCardImage(song: Song, lines: [String]) -> UIImage {
-        let size = CGSize(width: 720, height: 900)
+        let size = CGSize(width: 720, height: 920)
         let renderer = UIGraphicsImageRenderer(size: size)
         return renderer.image { ctx in
             let gradient = CGGradient(
                 colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: [UIColor(hex: "1E3264").cgColor, UIColor(hex: "121212").cgColor] as CFArray,
+                colors: [UIColor(hex: "1E3264").cgColor, UIColor(hex: "0D1117").cgColor] as CFArray,
                 locations: [0.0, 1.0]
             )!
             ctx.cgContext.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
@@ -300,46 +399,56 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
             song.title.draw(in: CGRect(x: 156, y: 66, width: 516, height: 38), withAttributes: titleAttr)
             song.artist.draw(in: CGRect(x: 156, y: 106, width: 516, height: 32), withAttributes: artistAttr)
 
+            let fontSize: CGFloat = lines.count >= 4 ? 32 : 38
             let lyricAttr: [NSAttributedString.Key: Any] = [
-                .font: UIFont.systemFont(ofSize: 38, weight: .heavy),
+                .font: UIFont.systemFont(ofSize: fontSize, weight: .heavy),
                 .foregroundColor: UIColor.white
             ]
             let body = lines.joined(separator: "\n\n")
-            body.draw(in: CGRect(x: 48, y: 210, width: 624, height: 580), withAttributes: lyricAttr)
+            body.draw(in: CGRect(x: 48, y: 205, width: 624, height: 610), withAttributes: lyricAttr)
 
             let brandAttr: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: 20, weight: .bold),
                 .foregroundColor: UIColor.spotifyGreen
             ]
-            "Freqa iOS".draw(at: CGPoint(x: 48, y: 825), withAttributes: brandAttr)
+            "Freqa iOS".draw(at: CGPoint(x: 48, y: 845), withAttributes: brandAttr)
         }
     }
 
     @objc private func offsetChanged() {
         currentOffset = Double(round(offsetSlider.value * 10) / 10)
-        offsetLabel.text = String(format: "Offset: %+.1fs", currentOffset)
+        offsetLabel.text = String(format: "Sync: %+.1fs", currentOffset)
     }
 
     @objc private func resetOffset() {
         offsetSlider.value = 0.0
         currentOffset = 0.0
-        offsetLabel.text = "Offset: 0.0s"
+        offsetLabel.text = "Sync: 0.0s"
     }
 
     private func loadLyrics() {
         guard let song = song else { return }
-        loadingIndicator.startAnimating()
         lyrics.removeAll()
         currentLineIndex = -1
         tableView.reloadData()
 
-        let providers = ["LRCLIB", "NetEase", "Fuzzy", "YouTube"]
-        let selectedProvider = providers[providerSegment.selectedSegmentIndex]
+        // 1. Instant offline saved lyrics if downloaded
+        if let offline = DownloadManager.shared.localLyrics(for: song.id) {
+            self.lyrics = offline
+            self.tableView.reloadData()
+            return
+        }
 
-        YouTubeManager.shared.fetchLyrics(song: song, provider: selectedProvider) { [weak self] parsedLyrics in
-            self?.loadingIndicator.stopAnimating()
-            self?.lyrics = parsedLyrics
-            self?.tableView.reloadData()
+        // 2. Auto-fetch best synced lyrics (LRCLIB -> NetEase -> YouTube)
+        loadingIndicator.startAnimating()
+        YouTubeManager.shared.fetchLyrics(song: song, provider: "LRCLIB") { [weak self] parsedLyrics in
+            guard let self = self else { return }
+            self.loadingIndicator.stopAnimating()
+            self.lyrics = parsedLyrics
+            if DownloadManager.shared.isSongDownloaded(song.id) && parsedLyrics.count > 1 {
+                DownloadManager.shared.saveOfflineLyrics(parsedLyrics, for: song.id)
+            }
+            self.tableView.reloadData()
         }
     }
 
@@ -363,19 +472,26 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
             let previousIndex = currentLineIndex
             currentLineIndex = activeIndex
 
-            // Animate visible cells smoothly without snapping via full tableView.reloadData()
             if previousIndex >= 0, let prevCell = tableView.cellForRow(at: IndexPath(row: previousIndex, section: 0)) as? LyricCell {
-                prevCell.configure(line: lyrics[previousIndex], isActive: false, currentTime: currentAdjustedTime, animated: true)
+                prevCell.configure(line: lyrics[previousIndex], isActive: false, currentTime: currentAdjustedTime, isShareMode: isSelectingLinesToShare, isSelectedForShare: selectedShareIndices.contains(previousIndex), animated: true)
             }
             if let activeCell = tableView.cellForRow(at: IndexPath(row: activeIndex, section: 0)) as? LyricCell {
-                activeCell.configure(line: lyrics[activeIndex], isActive: true, currentTime: currentAdjustedTime, animated: true)
+                activeCell.configure(line: lyrics[activeIndex], isActive: true, currentTime: currentAdjustedTime, isShareMode: isSelectingLinesToShare, isSelectedForShare: selectedShareIndices.contains(activeIndex), animated: true)
             }
 
-            tableView.scrollToRow(at: IndexPath(row: activeIndex, section: 0), at: .middle, animated: true)
+            // Recalculate multi-line row heights smoothly so 2+ line lyrics NEVER truncate with "..."
+            UIView.performWithoutAnimation {
+                tableView.beginUpdates()
+                tableView.endUpdates()
+            }
+
+            if !isSelectingLinesToShare {
+                tableView.scrollToRow(at: IndexPath(row: activeIndex, section: 0), at: .middle, animated: true)
+            }
         } else if activeIndex >= 0 {
             let activePath = IndexPath(row: activeIndex, section: 0)
             if let cell = tableView.cellForRow(at: activePath) as? LyricCell {
-                cell.configure(line: lyrics[activeIndex], isActive: true, currentTime: currentAdjustedTime, animated: false)
+                cell.configure(line: lyrics[activeIndex], isActive: true, currentTime: currentAdjustedTime, isShareMode: isSelectingLinesToShare, isSelectedForShare: selectedShareIndices.contains(activeIndex), animated: false)
             }
         }
     }
@@ -387,11 +503,42 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "LyricCell", for: indexPath) as! LyricCell
         let line = lyrics[indexPath.row]
-        cell.configure(line: line, isActive: indexPath.row == currentLineIndex, currentTime: currentAdjustedTime, animated: false)
+        cell.configure(
+            line: line,
+            isActive: indexPath.row == currentLineIndex,
+            currentTime: currentAdjustedTime,
+            isShareMode: isSelectingLinesToShare,
+            isSelectedForShare: selectedShareIndices.contains(indexPath.row),
+            animated: false
+        )
         return cell
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        if isSelectingLinesToShare {
+            if selectedShareIndices.contains(indexPath.row) {
+                selectedShareIndices.remove(indexPath.row)
+            } else if selectedShareIndices.count < maxShareLines {
+                selectedShareIndices.insert(indexPath.row)
+            } else {
+                SongContextMenu.showToast("Max \(maxShareLines) lines", in: self)
+                return
+            }
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            updateShareBarUI()
+            if let cell = tableView.cellForRow(at: indexPath) as? LyricCell {
+                cell.configure(
+                    line: lyrics[indexPath.row],
+                    isActive: indexPath.row == currentLineIndex,
+                    currentTime: currentAdjustedTime,
+                    isShareMode: true,
+                    isSelectedForShare: selectedShareIndices.contains(indexPath.row),
+                    animated: true
+                )
+            }
+            return
+        }
+
         let line = lyrics[indexPath.row]
         if let cell = tableView.cellForRow(at: indexPath) as? LyricCell {
             cell.animateTapBounce()
@@ -404,6 +551,7 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
 }
 
 class LyricCell: UITableViewCell {
+    private let cardContainer = UIView()
     private let lyricLabel = UILabel()
     private var currentlyActive = false
 
@@ -412,20 +560,32 @@ class LyricCell: UITableViewCell {
         backgroundColor = .clear
         selectionStyle = .none
 
+        cardContainer.translatesAutoresizingMaskIntoConstraints = false
+        cardContainer.layer.cornerRadius = 14
+        cardContainer.layer.cornerCurve = .continuous
+        cardContainer.layer.borderWidth = 0
+        contentView.addSubview(cardContainer)
+
         lyricLabel.translatesAutoresizingMaskIntoConstraints = false
         lyricLabel.numberOfLines = 0
+        lyricLabel.lineBreakMode = .byWordWrapping
         lyricLabel.textAlignment = .left
         lyricLabel.layer.shadowColor = UIColor.white.cgColor
         lyricLabel.layer.shadowOffset = .zero
-        lyricLabel.layer.shadowRadius = 10
+        lyricLabel.layer.shadowRadius = 12
         lyricLabel.layer.shadowOpacity = 0.0
-        contentView.addSubview(lyricLabel)
+        cardContainer.addSubview(lyricLabel)
 
         NSLayoutConstraint.activate([
-            lyricLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 13),
-            lyricLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -13),
-            lyricLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
-            lyricLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24)
+            cardContainer.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
+            cardContainer.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6),
+            cardContainer.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
+            cardContainer.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
+
+            lyricLabel.topAnchor.constraint(equalTo: cardContainer.topAnchor, constant: 10),
+            lyricLabel.bottomAnchor.constraint(equalTo: cardContainer.bottomAnchor, constant: -10),
+            lyricLabel.leadingAnchor.constraint(equalTo: cardContainer.leadingAnchor, constant: 10),
+            lyricLabel.trailingAnchor.constraint(equalTo: cardContainer.trailingAnchor, constant: -10)
         ])
     }
 
@@ -433,36 +593,36 @@ class LyricCell: UITableViewCell {
 
     func animateTapBounce() {
         UIView.animate(withDuration: 0.12, animations: {
-            self.lyricLabel.transform = CGAffineTransform(scaleX: 0.96, y: 0.96)
+            self.cardContainer.transform = CGAffineTransform(scaleX: 0.96, y: 0.96)
         }) { _ in
-            UIView.animate(withDuration: 0.3, delay: 0, usingSpringWithDamping: 0.6, initialSpringVelocity: 0.8) {
-                self.lyricLabel.transform = self.currentlyActive ? CGAffineTransform(scaleX: 1.04, y: 1.04) : .identity
+            UIView.animate(withDuration: 0.34, delay: 0, usingSpringWithDamping: 0.6, initialSpringVelocity: 0.8) {
+                self.cardContainer.transform = self.currentlyActive ? CGAffineTransform(scaleX: 1.02, y: 1.02).translatedBy(x: 0, y: -2) : .identity
             }
         }
     }
 
-    func configure(line: LyricLine, isActive: Bool, currentTime: Double, animated: Bool = false) {
+    func configure(line: LyricLine, isActive: Bool, currentTime: Double, isShareMode: Bool = false, isSelectedForShare: Bool = false, animated: Bool = false) {
         currentlyActive = isActive
 
-        let applyState = {
-            self.lyricLabel.transform = isActive ? CGAffineTransform(scaleX: 1.04, y: 1.04) : .identity
-            self.lyricLabel.alpha = isActive ? 1.0 : 0.42
-            self.lyricLabel.layer.shadowOpacity = isActive ? 0.35 : 0.0
-        }
+        let baseFont = UIFont.systemFont(ofSize: 24, weight: isActive ? .heavy : .bold)
 
-        if !isActive {
+        if isShareMode {
             lyricLabel.attributedText = nil
             lyricLabel.text = line.text
-            lyricLabel.font = .systemFont(ofSize: 22, weight: .bold)
+            lyricLabel.font = baseFont
+            lyricLabel.textColor = isSelectedForShare ? .white : UIColor.white.withAlphaComponent(0.62)
+        } else if !isActive {
+            lyricLabel.attributedText = nil
+            lyricLabel.text = line.text
+            lyricLabel.font = baseFont
             lyricLabel.textColor = UIColor.white.withAlphaComponent(0.75)
         } else if line.words.isEmpty {
             lyricLabel.attributedText = nil
             lyricLabel.text = line.text
-            lyricLabel.font = .systemFont(ofSize: 27, weight: .heavy)
+            lyricLabel.font = baseFont
             lyricLabel.textColor = .white
         } else {
             let attributed = NSMutableAttributedString()
-            let activeFont = UIFont.systemFont(ofSize: 27, weight: .heavy)
             for (idx, word) in line.words.enumerated() {
                 let isSung = currentTime >= word.startTime
                 let color: UIColor = isSung ? .white : UIColor.white.withAlphaComponent(0.38)
@@ -470,7 +630,7 @@ class LyricCell: UITableViewCell {
                 let part = NSAttributedString(
                     string: word.text + suffix,
                     attributes: [
-                        .font: activeFont,
+                        .font: baseFont,
                         .foregroundColor: color
                     ]
                 )
@@ -479,12 +639,29 @@ class LyricCell: UITableViewCell {
             lyricLabel.attributedText = attributed
         }
 
+        let applyVisuals = {
+            if isShareMode {
+                self.cardContainer.backgroundColor = isSelectedForShare ? UIColor.spotifyGreen.withAlphaComponent(0.24) : UIColor.white.withAlphaComponent(0.05)
+                self.cardContainer.layer.borderWidth = isSelectedForShare ? 1.5 : 0
+                self.cardContainer.layer.borderColor = UIColor.spotifyGreen.cgColor
+                self.cardContainer.transform = isSelectedForShare ? CGAffineTransform(scaleX: 1.01, y: 1.01) : .identity
+                self.lyricLabel.alpha = isSelectedForShare ? 1.0 : 0.65
+                self.lyricLabel.layer.shadowOpacity = 0
+            } else {
+                self.cardContainer.backgroundColor = .clear
+                self.cardContainer.layer.borderWidth = 0
+                self.cardContainer.transform = isActive ? CGAffineTransform(scaleX: 1.02, y: 1.02).translatedBy(x: 0, y: -2) : .identity
+                self.lyricLabel.alpha = isActive ? 1.0 : 0.36
+                self.lyricLabel.layer.shadowOpacity = isActive ? 0.38 : 0.0
+            }
+        }
+
         if animated {
-            UIView.animate(withDuration: 0.38, delay: 0, usingSpringWithDamping: 0.78, initialSpringVelocity: 0.4, options: [.allowUserInteraction]) {
-                applyState()
+            UIView.animate(withDuration: 0.42, delay: 0, usingSpringWithDamping: 0.76, initialSpringVelocity: 0.5, options: [.allowUserInteraction]) {
+                applyVisuals()
             }
         } else {
-            applyState()
+            applyVisuals()
         }
     }
 }

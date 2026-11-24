@@ -1,6 +1,7 @@
 import UIKit
 
-/// Thread-safe, memory-cached image loader with automatic YouTube thumbnail fallback & cell-reuse safety.
+/// Thread-safe, memory-cached image loader with offline saved artwork support,
+/// automatic YouTube thumbnail fallback & cell-reuse safety.
 final class ImageLoader {
     static let shared = ImageLoader()
 
@@ -24,7 +25,6 @@ final class ImageLoader {
         if raw.hasPrefix("//") {
             raw = "https:" + raw
         }
-        // Only Google image hosts support =wXXX-hXXX sizing; never split i.ytimg.com query params!
         if raw.contains("googleusercontent.com") || raw.contains("ggpht.com") {
             let base = raw.components(separatedBy: "=").first ?? raw
             return URL(string: "\(base)=w\(size)-h\(size)-l90-rj")
@@ -33,6 +33,14 @@ final class ImageLoader {
     }
 
     func load(song: Song, size: Int = 300, into imageView: UIImageView, placeholder: UIImage? = nil) {
+        cancelLoad(for: imageView)
+        // 1. Instant offline artwork if downloaded
+        if let offlineImg = DownloadManager.shared.localArtworkImage(for: song.id) {
+            DispatchQueue.main.async {
+                imageView.image = offlineImg
+            }
+            return
+        }
         let primary = normalizedThumbnailURL(from: song.coverUrl, size: size)
         let fallback = song.fallbackThumbnailUrl.flatMap { URL(string: $0) }
         loadURL(primary ?? fallback, fallbackURL: primary != nil ? fallback : nil, into: imageView, placeholder: placeholder)
@@ -94,6 +102,10 @@ final class ImageLoader {
     }
 
     func fetchImage(song: Song, size: Int = 600, completion: @escaping (UIImage?) -> Void) {
+        if let offlineImg = DownloadManager.shared.localArtworkImage(for: song.id) {
+            DispatchQueue.main.async { completion(offlineImg) }
+            return
+        }
         let primary = normalizedThumbnailURL(from: song.coverUrl, size: size)
         let fallback = song.fallbackThumbnailUrl.flatMap { URL(string: $0) }
         fetchURL(primary ?? fallback, fallbackURL: primary != nil ? fallback : nil, completion: completion)

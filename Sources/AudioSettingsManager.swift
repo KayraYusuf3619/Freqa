@@ -45,7 +45,6 @@ final class AudioSettingsManager {
 
     private let defaults = UserDefaults.standard
 
-    // MARK: - Keys
     private enum Keys {
         static let crossfadeSeconds = "AT_CrossfadeSeconds"
         static let gaplessEnabled = "AT_GaplessEnabled"
@@ -54,6 +53,8 @@ final class AudioSettingsManager {
         static let playbackSpeed = "AT_PlaybackSpeed"
         static let privateSession = "AT_PrivateSession"
         static let dataSaver = "AT_DataSaver"
+        static let autoDataSaverOnCellular = "AT_AutoDataSaverOnCellular"
+        static let preferredWifiQuality = "AT_PreferredWifiQuality"
         static let audioQuality = "AudioQuality"
         static let eqEnabled = "AT_EQEnabled"
         static let eqPresetName = "AT_EQPresetName"
@@ -62,7 +63,6 @@ final class AudioSettingsManager {
         static let monoAudio = "AT_MonoAudio"
     }
 
-    // MARK: - Playback Preferences
     var crossfadeSeconds: Double {
         get { defaults.double(forKey: Keys.crossfadeSeconds) }
         set {
@@ -139,8 +139,38 @@ final class AudioSettingsManager {
             defaults.set(newValue, forKey: Keys.dataSaver)
             if newValue {
                 defaults.set("Low", forKey: Keys.audioQuality)
+            } else {
+                let wifiPref = defaults.string(forKey: Keys.preferredWifiQuality) ?? "High"
+                defaults.set(wifiPref, forKey: Keys.audioQuality)
             }
             NotificationCenter.default.post(name: .audioSettingsChanged, object: nil)
+        }
+    }
+
+    var autoDataSaverOnCellular: Bool {
+        get { defaults.bool(forKey: Keys.autoDataSaverOnCellular) }
+        set {
+            defaults.set(newValue, forKey: Keys.autoDataSaverOnCellular)
+            if newValue {
+                applyCellularAutoDataSaver(isCellular: NetworkMonitor.shared.isCellular)
+            }
+            NotificationCenter.default.post(name: .audioSettingsChanged, object: nil)
+        }
+    }
+
+    func applyCellularAutoDataSaver(isCellular: Bool) {
+        if isCellular {
+            if !isDataSaverEnabled {
+                let current = audioQuality
+                if current != "Low" {
+                    defaults.set(current, forKey: Keys.preferredWifiQuality)
+                }
+                isDataSaverEnabled = true
+            }
+        } else {
+            if isDataSaverEnabled {
+                isDataSaverEnabled = false
+            }
         }
     }
 
@@ -149,13 +179,14 @@ final class AudioSettingsManager {
         set {
             defaults.set(newValue, forKey: Keys.audioQuality)
             if newValue != "Low" {
+                defaults.set(newValue, forKey: Keys.preferredWifiQuality)
                 defaults.set(false, forKey: Keys.dataSaver)
             }
             NotificationCenter.default.post(name: .audioSettingsChanged, object: nil)
         }
     }
 
-    /// 0 = System, 1 = Dark (Spotify default), 2 = Light
+    /// 0 = System, 1 = Dark, 2 = Light
     var appearanceMode: Int {
         get {
             if defaults.object(forKey: Keys.appearanceStyle) == nil { return 1 }

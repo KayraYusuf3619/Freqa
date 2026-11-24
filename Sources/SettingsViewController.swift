@@ -60,7 +60,6 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
         tableView.reloadData()
     }
 
-    // MARK: - TableView DataSource
     func numberOfSections(in tableView: UITableView) -> Int {
         return Section.allCases.count
     }
@@ -73,7 +72,7 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
         switch Section(rawValue: section) {
         case .account: return 1
         case .playback: return 4
-        case .audioAndData: return 3
+        case .audioAndData: return 4
         case .privacyAndStats: return 3
         case .storageAndSocial: return 3
         case .none: return 0
@@ -133,6 +132,15 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
                 sw.onTintColor = .spotifyGreen
                 sw.addTarget(self, action: #selector(dataSaverSwitchChanged(_:)), for: .valueChanged)
                 cell.accessoryView = sw
+            case 2:
+                cell.textLabel?.text = "Auto Data Saver on Cellular"
+                cell.detailTextLabel?.text = nil
+                cell.accessoryType = .none
+                let sw = UISwitch()
+                sw.isOn = mgr.autoDataSaverOnCellular
+                sw.onTintColor = .spotifyGreen
+                sw.addTarget(self, action: #selector(autoCellularDataSaverChanged(_:)), for: .valueChanged)
+                cell.accessoryView = sw
             default:
                 cell.textLabel?.text = "Appearance"
                 let modes = ["System", "Dark", "Light"]
@@ -173,8 +181,8 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
             default:
                 cell.textLabel?.text = "Discord Rich Presence"
                 let hasRPC = DiscordRPCManager.shared.isConfigured
-                cell.detailTextLabel?.text = hasRPC ? "Profile Active" : "Set Up"
-                cell.detailTextLabel?.textColor = hasRPC ? .spotifyGreen : .secondaryLabel
+                cell.detailTextLabel?.text = hasRPC ? "Connected ✓" : "Connect"
+                cell.detailTextLabel?.textColor = hasRPC ? .spotifyGreen : .systemBlue
             }
 
         case .none:
@@ -183,7 +191,6 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
         return cell
     }
 
-    // MARK: - Selection Handling
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
 
@@ -204,7 +211,7 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
         case .audioAndData:
             switch indexPath.row {
             case 0: showAudioQualitySheet()
-            case 2: showAppearanceSheet()
+            case 3: showAppearanceSheet()
             default: break
             }
         case .privacyAndStats:
@@ -223,7 +230,7 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
             case 1:
                 clearCache()
             default:
-                toggleDiscord()
+                handleDiscordTap()
             }
         case .none:
             break
@@ -236,6 +243,11 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
 
     @objc private func dataSaverSwitchChanged(_ sender: UISwitch) {
         AudioSettingsManager.shared.isDataSaverEnabled = sender.isOn
+        tableView.reloadData()
+    }
+
+    @objc private func autoCellularDataSaverChanged(_ sender: UISwitch) {
+        AudioSettingsManager.shared.autoDataSaverOnCellular = sender.isOn
         tableView.reloadData()
     }
 
@@ -315,39 +327,25 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
         present(alert, animated: true)
     }
 
-    private func toggleDiscord() {
-        let alert = UIAlertController(
-            title: "Discord Rich Presence",
-            message: "Shows \"Listening to Freqa\" with live song & timestamps directly on your Discord profile.\n\nPaste your Discord token (leave empty to disconnect).",
-            preferredStyle: .alert
-        )
-        alert.addTextField { textField in
-            textField.placeholder = "Discord Token"
-            textField.isSecureTextEntry = true
-            textField.text = DiscordRPCManager.shared.userToken
-        }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+    private func handleDiscordTap() {
         if DiscordRPCManager.shared.isConfigured {
-            alert.addAction(UIAlertAction(title: "Disconnect", style: .destructive) { _ in
+            let sheet = UIAlertController(title: "Discord Rich Presence", message: "Your Discord profile is connected and displays \"Listening to Freqa\" while playing.", preferredStyle: .actionSheet)
+            sheet.addAction(UIAlertAction(title: "Reconnect Discord Account", style: .default) { _ in
+                let vc = DiscordLoginViewController()
+                vc.modalPresentationStyle = .pageSheet
+                self.present(vc, animated: true)
+            })
+            sheet.addAction(UIAlertAction(title: "Disconnect", style: .destructive) { _ in
                 DiscordRPCManager.shared.userToken = nil
                 self.tableView.reloadData()
-                SongContextMenu.showToast("Discord RPC disconnected", in: self)
+                SongContextMenu.showToast("Discord disconnected", in: self)
             })
+            sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            present(sheet, animated: true)
+        } else {
+            let vc = DiscordLoginViewController()
+            vc.modalPresentationStyle = .pageSheet
+            present(vc, animated: true)
         }
-        alert.addAction(UIAlertAction(title: "Save", style: .default) { _ in
-            let token = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            DiscordRPCManager.shared.userToken = token.isEmpty ? nil : token
-            if let song = HiddenPlayerManager.shared.currentSong, HiddenPlayerManager.shared.isPlaying {
-                DiscordRPCManager.shared.updatePresence(
-                    song: song,
-                    isPlaying: true,
-                    elapsed: HiddenPlayerManager.shared.currentTime,
-                    duration: HiddenPlayerManager.shared.duration
-                )
-            }
-            self.tableView.reloadData()
-            SongContextMenu.showToast(token.isEmpty ? "Discord RPC disabled" : "Discord Profile RPC active", in: self)
-        })
-        present(alert, animated: true)
     }
 }
