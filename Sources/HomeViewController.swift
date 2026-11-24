@@ -14,8 +14,10 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
 
         let statsBtn = UIBarButtonItem(image: UIImage(systemName: "chart.bar.fill"), style: .plain, target: self, action: #selector(openWrappedStats))
         statsBtn.tintColor = .spotifyGreen
+        let togetherBtn = UIBarButtonItem(image: UIImage(systemName: "person.2.wave.2.fill"), style: .plain, target: self, action: #selector(openFreqaTogether))
+        togetherBtn.tintColor = .spotifyGreen
         let refreshBtn = UIBarButtonItem(barButtonSystemItem: .refresh, target: self, action: #selector(loadFeed))
-        navigationItem.rightBarButtonItems = [refreshBtn, statsBtn]
+        navigationItem.rightBarButtonItems = [refreshBtn, statsBtn, togetherBtn]
 
         setupCollectionView()
         loadFeed()
@@ -41,6 +43,12 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
         case 12..<18: return "Good afternoon"
         default: return "Good evening"
         }
+    }
+
+    @objc private func openFreqaTogether() {
+        let vc = FreqaTogetherViewController()
+        let nav = UINavigationController(rootViewController: vc)
+        present(nav, animated: true)
     }
 
     @objc private func openWrappedStats() {

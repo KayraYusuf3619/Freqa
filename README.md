@@ -18,6 +18,7 @@
 - **Autoplay & Song Radio** — Automatically queues related songs when your playlist finishes, or start an instant Song Radio from any track.
 
 ### Library, Discovery & Social
+- **Freqa Together** — Real-time collaborative listening sessions (host & join nearby over Wi-Fi/Bluetooth) with synced play/pause/seek and a shared live queue.
 - **Home & Discovery** — Time-of-day greeting, *Jump Back In* (Recently Played), *Your Liked Songs*, and personalized music carousels.
 - **Search & Browse** — Dedicated Search tab with 12 genre & mood browse cards, recent search history, and song/playlist filtering.
 - **Your Library** — Manage *Liked Songs*, custom local playlists (create, add/remove, drag-to-reorder, batch download), synced YouTube Music playlists, offline downloads, followed artists, and local audio files.

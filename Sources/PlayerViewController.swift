@@ -38,6 +38,7 @@ class PlayerViewController: UIViewController {
     private let sleepTimerButton = UIButton(type: .system)
     private let speedButton = UIButton(type: .system)
     private let eqButton = UIButton(type: .system)
+    private let togetherButton = UIButton(type: .system)
     private let queueButton = UIButton(type: .system)
 
     // Bottom Capsule Action Pills
@@ -70,6 +71,7 @@ class PlayerViewController: UIViewController {
         NotificationCenter.default.addObserver(self, selector: #selector(updateLikeUI), name: .likedSongsUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateSleepTimerUI), name: .sleepTimerUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateSpeedAndEQUI), name: .audioSettingsChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(updateTogetherUI), name: FreqaTogetherManager.stateChangedNotification, object: nil)
     }
 
     private func setupResponsiveUI() {
@@ -222,9 +224,10 @@ class PlayerViewController: UIViewController {
         configureUtilityButton(sleepTimerButton, icon: "moon.zzz.fill", action: #selector(sleepTimerTapped))
         configureUtilityButton(speedButton, icon: "speedometer", action: #selector(speedTapped))
         configureUtilityButton(eqButton, icon: "slider.vertical.3", action: #selector(eqTapped))
+        configureUtilityButton(togetherButton, icon: "person.2.wave.2.fill", action: #selector(togetherTapped))
         configureUtilityButton(queueButton, icon: "list.bullet", action: #selector(queueTapped))
 
-        let utilityStack = UIStackView(arrangedSubviews: [routePickerView, sleepTimerButton, speedButton, eqButton, queueButton])
+        let utilityStack = UIStackView(arrangedSubviews: [routePickerView, togetherButton, sleepTimerButton, speedButton, eqButton, queueButton])
         utilityStack.axis = .horizontal
         utilityStack.distribution = .equalSpacing
         utilityStack.alignment = .center
@@ -350,6 +353,7 @@ class PlayerViewController: UIViewController {
         updateRepeatUI()
         updateSleepTimerUI()
         updateSpeedAndEQUI()
+        updateTogetherUI()
 
         ImageLoader.shared.fetchImage(song: song, size: 800) { [weak self] image in
             guard let self = self, self.song?.id == song.id else { return }
@@ -408,6 +412,21 @@ class PlayerViewController: UIViewController {
         let eqVC = EqualizerViewController()
         let nav = UINavigationController(rootViewController: eqVC)
         present(nav, animated: true)
+    }
+
+    @objc private func togetherTapped() {
+        let vc = FreqaTogetherViewController()
+        let nav = UINavigationController(rootViewController: vc)
+        if let sheet = nav.sheetPresentationController {
+            sheet.detents = [.medium(), .large()]
+            sheet.prefersGrabberVisible = true
+        }
+        present(nav, animated: true)
+    }
+
+    @objc private func updateTogetherUI() {
+        let active = FreqaTogetherManager.shared.isActive
+        togetherButton.tintColor = active ? .spotifyGreen : UIColor.white.withAlphaComponent(0.85)
     }
 
     @objc private func queueTapped() {

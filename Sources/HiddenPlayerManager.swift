@@ -365,6 +365,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         updateNowPlayingInfo(song: song)
         DiscordRPCManager.shared.updatePresence(song: song, isPlaying: true, elapsed: 0, duration: 0)
         sendDiscordWebhookIfConfigured(song: song)
+        FreqaTogetherManager.shared.notifyLocalPlay(song: song)
         NotificationCenter.default.post(name: .nowPlayingUpdated, object: song)
         NotificationCenter.default.post(name: .playbackStateChanged, object: nil)
         NotificationCenter.default.post(name: .queueUpdated, object: nil)
@@ -608,6 +609,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     func playNext(_ song: Song) {
         upNextQueue.removeAll { $0.id == song.id }
         upNextQueue.insert(song, at: 0)
+        FreqaTogetherManager.shared.notifyLocalAddToQueue(song: song, playNext: true)
         preloadedSongId = nil
         preloadNextTrackIfNeeded()
         NotificationCenter.default.post(name: .queueUpdated, object: nil)
@@ -615,6 +617,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     func addToQueue(_ song: Song) {
         upNextQueue.append(song)
+        FreqaTogetherManager.shared.notifyLocalAddToQueue(song: song, playNext: false)
         NotificationCenter.default.post(name: .queueUpdated, object: nil)
     }
 
@@ -947,6 +950,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         } else {
             webView.evaluateJavaScript("document.querySelector('video')?.pause();", completionHandler: nil)
         }
+        FreqaTogetherManager.shared.notifyLocalPause()
         DiscordRPCManager.shared.updatePresence(song: currentSong, isPlaying: false, elapsed: currentTime, duration: duration)
         var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [String: Any]()
         nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = 0.0
@@ -966,6 +970,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             silentKeepAlivePlayer?.play()
             webView.evaluateJavaScript("let v = document.querySelector('video'); if(v) { v.playbackRate = \(speed); v.play(); }", completionHandler: nil)
         }
+        FreqaTogetherManager.shared.notifyLocalResume()
         DiscordRPCManager.shared.updatePresence(song: currentSong, isPlaying: true, elapsed: currentTime, duration: duration)
         var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [String: Any]()
         nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = Double(speed)
@@ -982,6 +987,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         } else {
             webView.evaluateJavaScript("let v = document.querySelector('video'); if(v) { v.currentTime = \(clamped); }", completionHandler: nil)
         }
+        FreqaTogetherManager.shared.notifyLocalSeek(to: clamped)
         DiscordRPCManager.shared.updatePresence(song: currentSong, isPlaying: isPlaying, elapsed: clamped, duration: duration)
         var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [String: Any]()
         nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = clamped
