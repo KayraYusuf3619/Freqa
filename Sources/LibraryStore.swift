@@ -412,6 +412,12 @@ final class LibraryStore {
             return songs.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         case .artistAZ:
             return songs.sorted { $0.artist.localizedCaseInsensitiveCompare($1.artist) == .orderedAscending }
+        case .albumAZ:
+            return songs.sorted {
+                let a = ($0.album?.isEmpty == false) ? $0.album! : $0.title
+                let b = ($1.album?.isEmpty == false) ? $1.album! : $1.title
+                return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
+            }
         }
     }
 }

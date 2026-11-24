@@ -172,9 +172,9 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
                 cell.detailTextLabel?.text = nil
             default:
                 cell.textLabel?.text = "Discord Rich Presence"
-                let hasWebhook = !(UserDefaults.standard.string(forKey: "DiscordWebhook") ?? "").isEmpty
-                cell.detailTextLabel?.text = hasWebhook ? "Active" : "Set Up"
-                cell.detailTextLabel?.textColor = hasWebhook ? .spotifyGreen : .secondaryLabel
+                let hasRPC = DiscordRPCManager.shared.isConfigured
+                cell.detailTextLabel?.text = hasRPC ? "Profile Active" : "Set Up"
+                cell.detailTextLabel?.textColor = hasRPC ? .spotifyGreen : .secondaryLabel
             }
 
         case .none:
@@ -241,6 +241,9 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
 
     @objc private func privateSessionChanged(_ sender: UISwitch) {
         AudioSettingsManager.shared.isPrivateSession = sender.isOn
+        if sender.isOn {
+            DiscordRPCManager.shared.updatePresence(song: nil, isPlaying: false, elapsed: 0, duration: 0)
+        }
         SongContextMenu.showToast(sender.isOn ? "Private Session On" : "Private Session Off", in: self)
     }
 
@@ -283,7 +286,7 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
 
     private func showAppearanceSheet() {
         let sheet = UIAlertController(title: "Appearance", message: nil, preferredStyle: .actionSheet)
-        let options = [("System Default", 0), ("Spotify Dark", 1), ("Light", 2)]
+        let options = [("System Default", 0), ("Dark", 1), ("Light", 2)]
         for (label, value) in options {
             sheet.addAction(UIAlertAction(title: label, style: .default) { _ in
                 AudioSettingsManager.shared.appearanceMode = value
@@ -313,20 +316,37 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
     }
 
     private func toggleDiscord() {
-        let alert = UIAlertController(title: "Discord Rich Presence", message: "Enter your Discord Webhook URL (leave empty to disable).", preferredStyle: .alert)
+        let alert = UIAlertController(
+            title: "Discord Rich Presence",
+            message: "Shows \"Listening to Freqa\" with live song & timestamps directly on your Discord profile.\n\nPaste your Discord token (leave empty to disconnect).",
+            preferredStyle: .alert
+        )
         alert.addTextField { textField in
-            textField.placeholder = "https://discord.com/api/webhooks/..."
-            textField.text = UserDefaults.standard.string(forKey: "DiscordWebhook")
+            textField.placeholder = "Discord Token"
+            textField.isSecureTextEntry = true
+            textField.text = DiscordRPCManager.shared.userToken
         }
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        if DiscordRPCManager.shared.isConfigured {
+            alert.addAction(UIAlertAction(title: "Disconnect", style: .destructive) { _ in
+                DiscordRPCManager.shared.userToken = nil
+                self.tableView.reloadData()
+                SongContextMenu.showToast("Discord RPC disconnected", in: self)
+            })
+        }
         alert.addAction(UIAlertAction(title: "Save", style: .default) { _ in
             let token = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if token.isEmpty {
-                UserDefaults.standard.removeObject(forKey: "DiscordWebhook")
-            } else {
-                UserDefaults.standard.set(token, forKey: "DiscordWebhook")
+            DiscordRPCManager.shared.userToken = token.isEmpty ? nil : token
+            if let song = HiddenPlayerManager.shared.currentSong, HiddenPlayerManager.shared.isPlaying {
+                DiscordRPCManager.shared.updatePresence(
+                    song: song,
+                    isPlaying: true,
+                    elapsed: HiddenPlayerManager.shared.currentTime,
+                    duration: HiddenPlayerManager.shared.duration
+                )
             }
             self.tableView.reloadData()
+            SongContextMenu.showToast(token.isEmpty ? "Discord RPC disabled" : "Discord Profile RPC active", in: self)
         })
         present(alert, animated: true)
     }

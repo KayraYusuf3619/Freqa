@@ -1,32 +1,54 @@
 import UIKit
 
-/// Thread-safe, memory-cached image loader with cell-reuse safety.
+/// Thread-safe, memory-cached image loader with automatic YouTube thumbnail fallback & cell-reuse safety.
 final class ImageLoader {
     static let shared = ImageLoader()
 
     private let cache = NSCache<NSString, UIImage>()
     private var runningTasks: [ObjectIdentifier: URLSessionDataTask] = [:]
     private let lock = NSLock()
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.requestCachePolicy = .returnCacheDataElseLoad
+        cfg.timeoutIntervalForRequest = 12
+        return URLSession(configuration: cfg)
+    }()
 
     private init() {
-        cache.countLimit = 300
-        cache.totalCostLimit = 60 * 1024 * 1024 // 60 MB
+        cache.countLimit = 400
+        cache.totalCostLimit = 80 * 1024 * 1024
     }
 
     func normalizedThumbnailURL(from urlString: String?, size: Int) -> URL? {
-        guard let urlString = urlString, !urlString.isEmpty else { return nil }
-        if urlString.contains("googleusercontent.com") || urlString.contains("ggpht.com") {
-            let base = urlString.components(separatedBy: "=").first ?? urlString
-            return URL(string: "\(base)=w\(size)-h\(size)")
+        guard var raw = urlString?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if raw.hasPrefix("//") {
+            raw = "https:" + raw
         }
-        return URL(string: urlString)
+        // Only Google image hosts support =wXXX-hXXX sizing; never split i.ytimg.com query params!
+        if raw.contains("googleusercontent.com") || raw.contains("ggpht.com") {
+            let base = raw.components(separatedBy: "=").first ?? raw
+            return URL(string: "\(base)=w\(size)-h\(size)-l90-rj")
+        }
+        return URL(string: raw)
     }
 
-    func load(urlString: String?, size: Int = 300, into imageView: UIImageView, placeholder: UIImage? = nil) {
+    func load(song: Song, size: Int = 300, into imageView: UIImageView, placeholder: UIImage? = nil) {
+        let primary = normalizedThumbnailURL(from: song.coverUrl, size: size)
+        let fallback = song.fallbackThumbnailUrl.flatMap { URL(string: $0) }
+        loadURL(primary ?? fallback, fallbackURL: primary != nil ? fallback : nil, into: imageView, placeholder: placeholder)
+    }
+
+    func load(urlString: String?, fallbackUrlString: String? = nil, size: Int = 300, into imageView: UIImageView, placeholder: UIImage? = nil) {
+        let primary = normalizedThumbnailURL(from: urlString, size: size)
+        let fallback = normalizedThumbnailURL(from: fallbackUrlString, size: size)
+        loadURL(primary ?? fallback, fallbackURL: primary != nil ? fallback : nil, into: imageView, placeholder: placeholder)
+    }
+
+    private func loadURL(_ url: URL?, fallbackURL: URL?, into imageView: UIImageView, placeholder: UIImage?) {
         let key = ObjectIdentifier(imageView)
         cancelLoad(for: imageView)
 
-        guard let url = normalizedThumbnailURL(from: urlString, size: size) else {
+        guard let url = url else {
             DispatchQueue.main.async {
                 imageView.image = placeholder
             }
@@ -42,22 +64,26 @@ final class ImageLoader {
         }
 
         DispatchQueue.main.async {
-            if let placeholder = placeholder {
-                imageView.image = placeholder
-            }
+            imageView.image = placeholder
         }
 
-        let task = URLSession.shared.dataTask(with: url) { [weak self, weak imageView] data, _, _ in
+        var request = URLRequest(url: url)
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+
+        let task = session.dataTask(with: request) { [weak self, weak imageView] data, response, error in
             guard let self = self else { return }
             self.lock.lock()
             self.runningTasks.removeValue(forKey: key)
             self.lock.unlock()
 
-            guard let data = data, let image = UIImage(data: data) else { return }
-            self.cache.setObject(image, forKey: cacheKey, cost: data.count)
-
-            DispatchQueue.main.async {
-                imageView?.image = image
+            let httpOK = (response as? HTTPURLResponse)?.statusCode ?? 200 < 400
+            if error == nil, httpOK, let data = data, let image = UIImage(data: data), image.size.width > 1 {
+                self.cache.setObject(image, forKey: cacheKey, cost: data.count)
+                DispatchQueue.main.async {
+                    imageView?.image = image
+                }
+            } else if let fb = fallbackURL, fb != url, let iv = imageView {
+                self.loadURL(fb, fallbackURL: nil, into: iv, placeholder: placeholder)
             }
         }
 
@@ -67,8 +93,19 @@ final class ImageLoader {
         task.resume()
     }
 
+    func fetchImage(song: Song, size: Int = 600, completion: @escaping (UIImage?) -> Void) {
+        let primary = normalizedThumbnailURL(from: song.coverUrl, size: size)
+        let fallback = song.fallbackThumbnailUrl.flatMap { URL(string: $0) }
+        fetchURL(primary ?? fallback, fallbackURL: primary != nil ? fallback : nil, completion: completion)
+    }
+
     func fetchImage(urlString: String?, size: Int = 600, completion: @escaping (UIImage?) -> Void) {
-        guard let url = normalizedThumbnailURL(from: urlString, size: size) else {
+        let primary = normalizedThumbnailURL(from: urlString, size: size)
+        fetchURL(primary, fallbackURL: nil, completion: completion)
+    }
+
+    private func fetchURL(_ url: URL?, fallbackURL: URL?, completion: @escaping (UIImage?) -> Void) {
+        guard let url = url else {
             DispatchQueue.main.async { completion(nil) }
             return
         }
@@ -77,13 +114,20 @@ final class ImageLoader {
             DispatchQueue.main.async { completion(cached) }
             return
         }
-        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            guard let data = data, let image = UIImage(data: data) else {
+
+        var request = URLRequest(url: url)
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+
+        session.dataTask(with: request) { [weak self] data, response, error in
+            let httpOK = (response as? HTTPURLResponse)?.statusCode ?? 200 < 400
+            if error == nil, httpOK, let data = data, let image = UIImage(data: data), image.size.width > 1 {
+                self?.cache.setObject(image, forKey: cacheKey, cost: data.count)
+                DispatchQueue.main.async { completion(image) }
+            } else if let fb = fallbackURL, fb != url {
+                self?.fetchURL(fb, fallbackURL: nil, completion: completion)
+            } else {
                 DispatchQueue.main.async { completion(nil) }
-                return
             }
-            self?.cache.setObject(image, forKey: cacheKey, cost: data.count)
-            DispatchQueue.main.async { completion(image) }
         }.resume()
     }
 

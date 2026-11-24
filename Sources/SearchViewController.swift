@@ -89,6 +89,8 @@ class SearchViewController: UIViewController, UISearchBarDelegate, UICollectionV
         resultsTableView.isHidden = true
         resultsTableView.delegate = self
         resultsTableView.dataSource = self
+        resultsTableView.register(SongRowCell.self, forCellReuseIdentifier: SongRowCell.reuseId)
+        resultsTableView.rowHeight = 64
         resultsTableView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 90, right: 0)
         view.addSubview(resultsTableView)
 
@@ -220,13 +222,12 @@ class SearchViewController: UIViewController, UISearchBarDelegate, UICollectionV
         let cell = tableView.dequeueReusableCell(withIdentifier: "SearchResultCell") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "SearchResultCell")
         if filterSegment.selectedSegmentIndex == 0 {
             let song = songResults[indexPath.row]
-            cell.textLabel?.text = song.title
-            cell.textLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-            cell.detailTextLabel?.text = song.artist
-            cell.detailTextLabel?.textColor = .secondaryLabel
-            cell.imageView?.image = UIImage(systemName: LibraryStore.shared.isLiked(song.id) ? "heart.fill" : "music.note")
-            cell.imageView?.tintColor = LibraryStore.shared.isLiked(song.id) ? .spotifyGreen : .label
-            cell.accessoryType = .detailButton
+            let rowCell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
+            rowCell.configure(with: song, isNowPlaying: HiddenPlayerManager.shared.currentSong?.id == song.id) { [weak self] in
+                guard let self = self else { return }
+                SongContextMenu.presentSongOptions(for: song, from: self)
+            }
+            return rowCell
         } else {
             let pl = playlistResults[indexPath.row]
             cell.textLabel?.text = pl.title

@@ -25,6 +25,7 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         NotificationCenter.default.addObserver(self, selector: #selector(handleLoginSuccess), name: .youTubeLoginSuccess, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(reloadAllData), name: .libraryUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(reloadAllData), name: .likedSongsUpdated, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(reloadAllData), name: .nowPlayingUpdated, object: nil)
     }
 
     deinit {
@@ -139,6 +140,8 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         tableView.translatesAutoresizingMaskIntoConstraints = false
         tableView.delegate = self
         tableView.dataSource = self
+        tableView.register(SongRowCell.self, forCellReuseIdentifier: SongRowCell.reuseId)
+        tableView.rowHeight = 64
         tableView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 90, right: 0)
         view.addSubview(tableView)
 
@@ -181,11 +184,14 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     private func filteredLikedSongs() -> [Song] {
         let base = LibraryStore.shared.sortSongs(LibraryStore.shared.likedSongs, by: sortOption)
         guard !filterText.isEmpty else { return base }
-        return base.filter { $0.title.localizedCaseInsensitiveContains(filterText) || $0.artist.localizedCaseInsensitiveContains(filterText) }
+        return base.filter { $0.title.localizedCaseInsensitiveContains(filterText) || $0.artist.localizedCaseInsensitiveContains(filterText) || ($0.album?.localizedCaseInsensitiveContains(filterText) ?? false) }
     }
 
     private func filteredPlaylists() -> [Playlist] {
-        let all = LibraryStore.shared.customPlaylists + ytPlaylists
+        var all = LibraryStore.shared.customPlaylists + ytPlaylists
+        if sortOption == .titleAZ || sortOption == .albumAZ {
+            all.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        }
         guard !filterText.isEmpty else { return all }
         return all.filter { $0.title.localizedCaseInsensitiveContains(filterText) || $0.subtitle.localizedCaseInsensitiveContains(filterText) }
     }
@@ -193,7 +199,7 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     private func filteredDownloads() -> [Song] {
         let base = LibraryStore.shared.sortSongs(downloadedSongs, by: sortOption)
         guard !filterText.isEmpty else { return base }
-        return base.filter { $0.title.localizedCaseInsensitiveContains(filterText) || $0.artist.localizedCaseInsensitiveContains(filterText) }
+        return base.filter { $0.title.localizedCaseInsensitiveContains(filterText) || $0.artist.localizedCaseInsensitiveContains(filterText) || ($0.album?.localizedCaseInsensitiveContains(filterText) ?? false) }
     }
 
     private func filteredLocalFiles() -> [Song] {
@@ -203,7 +209,10 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     }
 
     private func filteredArtists() -> [String] {
-        let base = LibraryStore.shared.followedArtists
+        var base = LibraryStore.shared.followedArtists
+        if sortOption == .artistAZ || sortOption == .titleAZ {
+            base.sort { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        }
         guard !filterText.isEmpty else { return base }
         return base.filter { $0.localizedCaseInsensitiveContains(filterText) }
     }
@@ -220,97 +229,91 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: "LibCell") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "LibCell")
-        cell.accessoryType = .none
-        cell.selectionStyle = .default
-        cell.textLabel?.textColor = .label
-        cell.detailTextLabel?.textColor = .secondaryLabel
-        cell.textLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        let currentId = HiddenPlayerManager.shared.currentSong?.id
 
         switch segmentedControl.selectedSegmentIndex {
         case 0:
             let items = filteredLikedSongs()
-            if items.isEmpty {
-                cell.textLabel?.text = "No Liked Songs yet"
-                cell.detailTextLabel?.text = "Tap the heart icon on any song to save it here."
-                cell.textLabel?.textColor = .secondaryLabel
-                cell.imageView?.image = UIImage(systemName: "heart")
-                cell.imageView?.tintColor = .secondaryLabel
-                cell.selectionStyle = .none
-            } else {
+            if !items.isEmpty {
                 let song = items[indexPath.row]
-                cell.textLabel?.text = song.title
-                cell.detailTextLabel?.text = song.artist
-                cell.imageView?.image = UIImage(systemName: "heart.fill")
-                cell.imageView?.tintColor = .spotifyGreen
-                cell.accessoryType = .detailButton
+                let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
+                cell.configure(with: song, isNowPlaying: song.id == currentId) { [weak self] in
+                    guard let self = self else { return }
+                    SongContextMenu.presentSongOptions(for: song, from: self)
+                }
+                return cell
             }
+            return makeEmptyCell(title: "No Liked Songs yet", subtitle: "Tap the heart icon on any song to save it here.", icon: "heart")
+
         case 1:
             let items = filteredPlaylists()
             if items.isEmpty {
-                cell.textLabel?.text = "No playlists yet"
-                cell.detailTextLabel?.text = "Tap '+' to create a playlist or 'Sign In' to sync YouTube."
-                cell.textLabel?.textColor = .secondaryLabel
-                cell.imageView?.image = UIImage(systemName: "music.note.list")
-                cell.imageView?.tintColor = .secondaryLabel
-            } else {
-                let pl = items[indexPath.row]
-                cell.textLabel?.text = pl.title
-                cell.detailTextLabel?.text = pl.isLocal ? "Custom • \(pl.songs.count) songs" : pl.subtitle
-                cell.imageView?.image = UIImage(systemName: pl.isLocal ? "rectangle.stack.badge.plus" : "music.note.list")
-                cell.imageView?.tintColor = pl.isLocal ? .spotifyGreen : .systemPink
-                cell.accessoryType = .disclosureIndicator
+                return makeEmptyCell(title: "No playlists yet", subtitle: "Tap '+' to create a playlist or 'Sign In' to sync YouTube.", icon: "music.note.list")
             }
+            let pl = items[indexPath.row]
+            let cell = tableView.dequeueReusableCell(withIdentifier: "PlaylistCell") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "PlaylistCell")
+            cell.textLabel?.text = pl.title
+            cell.textLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+            cell.detailTextLabel?.text = pl.isLocal ? "Custom • \(pl.songs.count) songs" : pl.subtitle
+            cell.detailTextLabel?.textColor = .secondaryLabel
+            cell.imageView?.image = UIImage(systemName: pl.isLocal ? "rectangle.stack.badge.plus" : "music.note.list")
+            cell.imageView?.tintColor = pl.isLocal ? .spotifyGreen : .systemPink
+            cell.accessoryType = .disclosureIndicator
+            return cell
+
         case 2:
             let items = filteredDownloads()
-            if items.isEmpty {
-                cell.textLabel?.text = "No offline downloads yet"
-                cell.detailTextLabel?.text = "Tap Download in the player to listen without internet."
-                cell.textLabel?.textColor = .secondaryLabel
-                cell.imageView?.image = UIImage(systemName: "arrow.down.circle")
-                cell.imageView?.tintColor = .secondaryLabel
-                cell.selectionStyle = .none
-            } else {
+            if !items.isEmpty {
                 let song = items[indexPath.row]
-                cell.textLabel?.text = song.title
-                cell.detailTextLabel?.text = song.artist
-                cell.imageView?.image = UIImage(systemName: "checkmark.circle.fill")
-                cell.imageView?.tintColor = .spotifyGreen
-                cell.accessoryType = .detailButton
+                let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
+                cell.configure(with: song, isNowPlaying: song.id == currentId) { [weak self] in
+                    guard let self = self else { return }
+                    SongContextMenu.presentSongOptions(for: song, from: self)
+                }
+                return cell
             }
+            return makeEmptyCell(title: "No offline downloads yet", subtitle: "Tap Download in the player to listen without internet.", icon: "arrow.down.circle")
+
         case 3:
             let items = filteredLocalFiles()
-            if items.isEmpty {
-                cell.textLabel?.text = "No Local Audio Files"
-                cell.detailTextLabel?.text = "Tap '+' above to import MP3, M4A, WAV, or FLAC files."
-                cell.textLabel?.textColor = .secondaryLabel
-                cell.imageView?.image = UIImage(systemName: "folder.badge.plus")
-                cell.imageView?.tintColor = .spotifyGreen
-            } else {
+            if !items.isEmpty {
                 let song = items[indexPath.row]
-                cell.textLabel?.text = song.title
-                cell.detailTextLabel?.text = "\(song.artist) \(song.duration != nil ? "• \(song.duration!)" : "")"
-                cell.imageView?.image = UIImage(systemName: "doc.fill")
-                cell.imageView?.tintColor = .systemBlue
-                cell.accessoryType = .detailButton
+                let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
+                cell.configure(with: song, isNowPlaying: song.id == currentId) { [weak self] in
+                    guard let self = self else { return }
+                    SongContextMenu.presentSongOptions(for: song, from: self)
+                }
+                return cell
             }
+            return makeEmptyCell(title: "No Local Audio Files", subtitle: "Tap '+' above to import MP3, M4A, WAV, or FLAC files.", icon: "folder.badge.plus")
+
         default:
             let items = filteredArtists()
             if items.isEmpty {
-                cell.textLabel?.text = "No Followed Artists yet"
-                cell.detailTextLabel?.text = "Open any artist from a song's menu and tap Follow."
-                cell.textLabel?.textColor = .secondaryLabel
-                cell.imageView?.image = UIImage(systemName: "person.crop.circle")
-                cell.imageView?.tintColor = .secondaryLabel
-                cell.selectionStyle = .none
-            } else {
-                cell.textLabel?.text = items[indexPath.row]
-                cell.detailTextLabel?.text = "Followed Artist"
-                cell.imageView?.image = UIImage(systemName: "person.crop.circle.fill")
-                cell.imageView?.tintColor = .spotifyGreen
-                cell.accessoryType = .disclosureIndicator
+                return makeEmptyCell(title: "No Followed Artists yet", subtitle: "Open any artist from a song's menu and tap Follow.", icon: "person.crop.circle")
             }
+            let cell = tableView.dequeueReusableCell(withIdentifier: "ArtistRowCell") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "ArtistRowCell")
+            cell.textLabel?.text = items[indexPath.row]
+            cell.textLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+            cell.detailTextLabel?.text = "Followed Artist"
+            cell.detailTextLabel?.textColor = .secondaryLabel
+            cell.imageView?.image = UIImage(systemName: "person.crop.circle.fill")
+            cell.imageView?.tintColor = .spotifyGreen
+            cell.accessoryType = .disclosureIndicator
+            return cell
         }
+    }
+
+    private func makeEmptyCell(title: String, subtitle: String, icon: String) -> UITableViewCell {
+        let cell = tableView.dequeueReusableCell(withIdentifier: "EmptyLibCell") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "EmptyLibCell")
+        cell.textLabel?.text = title
+        cell.textLabel?.textColor = .secondaryLabel
+        cell.detailTextLabel?.text = subtitle
+        cell.detailTextLabel?.textColor = .tertiaryLabel
+        cell.imageView?.image = UIImage(systemName: icon)
+        cell.imageView?.tintColor = .secondaryLabel
+        cell.selectionStyle = .none
+        cell.accessoryType = .none
         return cell
     }
 
@@ -349,30 +352,12 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         }
     }
 
-    func tableView(_ tableView: UITableView, accessoryButtonTappedForRowWith indexPath: IndexPath) {
-        switch segmentedControl.selectedSegmentIndex {
-        case 0:
-            let items = filteredLikedSongs()
-            if indexPath.row < items.count { SongContextMenu.presentSongOptions(for: items[indexPath.row], from: self) }
-        case 2:
-            let items = filteredDownloads()
-            if indexPath.row < items.count { SongContextMenu.presentSongOptions(for: items[indexPath.row], from: self) }
-        case 3:
-            let items = filteredLocalFiles()
-            if indexPath.row < items.count { SongContextMenu.presentSongOptions(for: items[indexPath.row], from: self) }
-        default:
-            break
-        }
-    }
-
     func tableView(_ tableView: UITableView, commit editingStyle: UITableViewCell.EditingStyle, forRowAt indexPath: IndexPath) {
         guard editingStyle == .delete else { return }
         switch segmentedControl.selectedSegmentIndex {
         case 0:
             let items = filteredLikedSongs()
-            if indexPath.row < items.count {
-                LibraryStore.shared.toggleLike(items[indexPath.row])
-            }
+            if indexPath.row < items.count { LibraryStore.shared.toggleLike(items[indexPath.row]) }
         case 1:
             let items = filteredPlaylists()
             if indexPath.row < items.count, items[indexPath.row].isLocal {
@@ -386,22 +371,20 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
             }
         case 3:
             let items = filteredLocalFiles()
-            if indexPath.row < items.count {
-                LibraryStore.shared.deleteLocalImportedSong(items[indexPath.row])
-            }
+            if indexPath.row < items.count { LibraryStore.shared.deleteLocalImportedSong(items[indexPath.row]) }
         default:
             let items = filteredArtists()
-            if indexPath.row < items.count {
-                LibraryStore.shared.toggleFollowArtist(items[indexPath.row])
-            }
+            if indexPath.row < items.count { LibraryStore.shared.toggleFollowArtist(items[indexPath.row]) }
         }
     }
 }
 
-// MARK: - Playlist Detail (Supports both Custom Local & YouTube Playlists + Shuffle + Download All)
+// MARK: - Playlist Detail (Album Covers on Left + Sort by Default/Title/Artist/Album + Shuffle + Download All)
 class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITableViewDataSource {
     var playlist: Playlist?
+    private var originalSongs: [Song] = []
     var songs: [Song] = []
+    private var sortOption: LibrarySortOption = .recent
     let tableView = UITableView()
 
     override func viewDidLoad() {
@@ -415,6 +398,7 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
 
         NotificationCenter.default.addObserver(self, selector: #selector(loadSongs), name: .libraryUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(reloadTable), name: .downloadCompleted, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(reloadTable), name: .nowPlayingUpdated, object: nil)
     }
 
     deinit {
@@ -423,15 +407,39 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
 
     private func setupNavActions() {
         var items: [UIBarButtonItem] = []
+        let sortBtn = UIBarButtonItem(image: UIImage(systemName: "arrow.up.arrow.down"), style: .plain, target: self, action: #selector(sortPlaylistTapped))
         let downloadAllBtn = UIBarButtonItem(image: UIImage(systemName: "arrow.down.circle"), style: .plain, target: self, action: #selector(downloadAllTapped))
         downloadAllBtn.tintColor = .spotifyGreen
         items.append(downloadAllBtn)
+        items.append(sortBtn)
 
         if playlist?.isLocal == true {
             let editBtn = UIBarButtonItem(title: "Edit", style: .plain, target: self, action: #selector(toggleEditMode))
             items.append(editBtn)
         }
         navigationItem.rightBarButtonItems = items
+    }
+
+    @objc private func sortPlaylistTapped() {
+        let sheet = UIAlertController(title: "Sort Playlist", message: nil, preferredStyle: .actionSheet)
+        for opt in LibrarySortOption.allCases {
+            let prefix = opt == sortOption ? "✓ " : ""
+            sheet.addAction(UIAlertAction(title: "\(prefix)\(opt.title)", style: .default) { [weak self] _ in
+                guard let self = self else { return }
+                self.sortOption = opt
+                self.applySort()
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        if let pop = sheet.popoverPresentationController {
+            pop.barButtonItem = navigationItem.rightBarButtonItems?[1]
+        }
+        present(sheet, animated: true)
+    }
+
+    private func applySort() {
+        songs = LibraryStore.shared.sortSongs(originalSongs, by: sortOption)
+        tableView.reloadData()
     }
 
     private func setupTableAndHeader() {
@@ -473,6 +481,8 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
         tableView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         tableView.delegate = self
         tableView.dataSource = self
+        tableView.register(SongRowCell.self, forCellReuseIdentifier: SongRowCell.reuseId)
+        tableView.rowHeight = 64
         tableView.tableHeaderView = header
         tableView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 90, right: 0)
         view.addSubview(tableView)
@@ -482,13 +492,13 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
         guard let pl = playlist else { return }
         if pl.isLocal, let updated = LibraryStore.shared.playlist(byId: pl.id) {
             self.playlist = updated
-            self.songs = updated.songs
-            self.tableView.reloadData()
+            self.originalSongs = updated.songs
+            self.applySort()
             return
         }
         YouTubeManager.shared.fetchPlaylistSongs(browseId: pl.id) { [weak self] fetched in
-            self?.songs = fetched
-            self?.tableView.reloadData()
+            self?.originalSongs = fetched
+            self?.applySort()
         }
     }
 
@@ -513,8 +523,8 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
 
     @objc private func toggleEditMode() {
         tableView.setEditing(!tableView.isEditing, animated: true)
-        if let items = navigationItem.rightBarButtonItems, items.count > 1 {
-            items[1].title = tableView.isEditing ? "Done" : "Edit"
+        if let items = navigationItem.rightBarButtonItems, items.count > 2 {
+            items[2].title = tableView.isEditing ? "Done" : "Edit"
         }
     }
 
@@ -523,16 +533,13 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: "plSong") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "plSong")
+        let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
         let song = songs[indexPath.row]
-        cell.textLabel?.text = song.title
-        cell.textLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-        cell.detailTextLabel?.text = song.artist
-        cell.detailTextLabel?.textColor = .secondaryLabel
-        let downloaded = DownloadManager.shared.isSongDownloaded(song.id)
-        cell.imageView?.image = UIImage(systemName: downloaded ? "checkmark.circle.fill" : "play.circle")
-        cell.imageView?.tintColor = downloaded ? .spotifyGreen : .secondaryLabel
-        cell.accessoryType = .detailButton
+        let isNowPlaying = HiddenPlayerManager.shared.currentSong?.id == song.id
+        cell.configure(with: song, isNowPlaying: isNowPlaying) { [weak self] in
+            guard let self = self else { return }
+            SongContextMenu.presentSongOptions(for: song, from: self)
+        }
         return cell
     }
 
@@ -542,27 +549,24 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
         HiddenPlayerManager.shared.play(song: song, inQueue: songs, contextName: playlist?.title ?? "Playlist")
     }
 
-    func tableView(_ tableView: UITableView, accessoryButtonTappedForRowWith indexPath: IndexPath) {
-        SongContextMenu.presentSongOptions(for: songs[indexPath.row], from: self)
-    }
-
     func tableView(_ tableView: UITableView, canEditRowAt indexPath: IndexPath) -> Bool {
-        return playlist?.isLocal == true
+        return playlist?.isLocal == true && sortOption == .recent
     }
 
     func tableView(_ tableView: UITableView, canMoveRowAt indexPath: IndexPath) -> Bool {
-        return playlist?.isLocal == true
+        return playlist?.isLocal == true && sortOption == .recent
     }
 
     func tableView(_ tableView: UITableView, moveRowAt sourceIndexPath: IndexPath, to destinationIndexPath: IndexPath) {
-        guard let pl = playlist, pl.isLocal else { return }
+        guard let pl = playlist, pl.isLocal, sortOption == .recent else { return }
         LibraryStore.shared.moveSong(inPlaylist: pl.id, from: sourceIndexPath.row, to: destinationIndexPath.row)
-        let moved = songs.remove(at: sourceIndexPath.row)
-        songs.insert(moved, at: destinationIndexPath.row)
+        let moved = originalSongs.remove(at: sourceIndexPath.row)
+        originalSongs.insert(moved, at: destinationIndexPath.row)
+        songs = originalSongs
     }
 
     func tableView(_ tableView: UITableView, commit editingStyle: UITableViewCell.EditingStyle, forRowAt indexPath: IndexPath) {
-        guard let pl = playlist, pl.isLocal, editingStyle == .delete else { return }
+        guard let pl = playlist, pl.isLocal, sortOption == .recent, editingStyle == .delete else { return }
         LibraryStore.shared.removeSong(at: indexPath.row, fromPlaylist: pl.id)
     }
 }

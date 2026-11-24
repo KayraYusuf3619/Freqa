@@ -9,27 +9,36 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     private var webView: WKWebView!
     private var avPlayer: AVPlayer?
+    private var fadingOutPlayer: AVPlayer?
     private var playerItemStatusObserver: NSKeyValueObservation?
     private var silentKeepAlivePlayer: AVAudioPlayer?
     private var timeObserverToken: Any?
     private var usingNativePlayer = false
+    private var webViewActive = false
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
-    private var fadeTimer: Timer?
+    private var fadeInTimer: Timer?
+    private var fadeOutTimer: Timer?
     private var isTransitioningTrack = false
     private var lastRecordedPlaySongId: String?
     private var activeSongPlayStartTime: Date?
     private var activeLoadToken = UUID()
     private var hasHandedOffWebStreamToNative = false
 
+    // Next-track preloading for instant, freeze-free transitions & true overlapping crossfade
+    private var preloadedSongId: String?
+    private var preloadedURL: URL?
+    private var preloadedHeaders: [String: String] = [:]
+    private var isPreloadingNext = false
+
     // Live Deciphered Stream URL (Used by DownloadManager for instant downloads)
     var currentStreamURL: URL?
     var currentStreamUserAgent: String = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
     private let webUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
 
-    // Playback State & Spotify-style Queue
-    var queue: [Song] = []              // Main context queue
-    var upNextQueue: [Song] = []        // Priority user-added queue ("Play Next" / "Add to Queue")
-    var playedHistory: [Song] = []      // Back-skip history
+    // Playback State & Queue
+    var queue: [Song] = []
+    var upNextQueue: [Song] = []
+    var playedHistory: [Song] = []
     var currentIndex: Int = 0
     var currentSong: Song?
     var currentContextName: String = "Freqa"
@@ -65,7 +74,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
     }
 
-    // Safe little-endian silent WAV generator for transition keep-alive
     private func setupSilentKeepAlivePlayer() {
         let sampleRate: Int32 = 8000
         let numSamples = Int(sampleRate)
@@ -108,7 +116,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private func setupLifecycleObservers() {
         NotificationCenter.default.addObserver(self, selector: #selector(skipNext), name: NSNotification.Name("SkipNext"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(skipPrevious), name: NSNotification.Name("SkipPrevious"), object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(avPlayerDidFinish), name: .AVPlayerItemDidPlayToEndTime, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(avPlayerDidFinish(_:)), name: .AVPlayerItemDidPlayToEndTime, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleEnteringBackground), name: UIApplication.willResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleEnteringBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleAudioInterruption), name: AVAudioSession.interruptionNotification, object: nil)
@@ -135,7 +143,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         try? AVAudioSession.sharedInstance().setActive(true)
 
         if usingNativePlayer {
-            // Native AVPlayer continues reliably in background — ensure rate stays active
             avPlayer?.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
             if avPlayer?.timeControlStatus != .playing {
                 avPlayer?.play()
@@ -144,7 +151,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             return
         }
 
-        // If still on WebView fallback, try immediate handoff to native AVPlayer if stream URL is ready
         if let streamURL = currentStreamURL, !hasHandedOffWebStreamToNative {
             handoffWebStreamToNativeAVPlayer(streamURL: streamURL, seekTime: currentTime)
             return
@@ -168,7 +174,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
               let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else { return }
         if reason == .oldDeviceUnavailable && isPlaying {
-            // Pause when headphones are unplugged (standard iOS behavior)
             DispatchQueue.main.async { self.pause() }
         }
     }
@@ -179,9 +184,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
               let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
 
         if type == .began {
-            if isPlaying {
-                pause()
-            }
+            if isPlaying { pause() }
         } else if type == .ended {
             let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
@@ -268,27 +271,15 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     private func setupRemoteTransportControls() {
         let commandCenter = MPRemoteCommandCenter.shared()
-        commandCenter.playCommand.addTarget { [weak self] _ in
-            self?.resume()
-            return .success
-        }
-        commandCenter.pauseCommand.addTarget { [weak self] _ in
-            self?.pause()
-            return .success
-        }
+        commandCenter.playCommand.addTarget { [weak self] _ in self?.resume(); return .success }
+        commandCenter.pauseCommand.addTarget { [weak self] _ in self?.pause(); return .success }
         commandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let self = self else { return .commandFailed }
             self.isPlaying ? self.pause() : self.resume()
             return .success
         }
-        commandCenter.nextTrackCommand.addTarget { [weak self] _ in
-            self?.skipNext()
-            return .success
-        }
-        commandCenter.previousTrackCommand.addTarget { [weak self] _ in
-            self?.skipPrevious()
-            return .success
-        }
+        commandCenter.nextTrackCommand.addTarget { [weak self] _ in self?.skipNext(); return .success }
+        commandCenter.previousTrackCommand.addTarget { [weak self] _ in self?.skipPrevious(); return .success }
         commandCenter.changePlaybackPositionCommand.addTarget { [weak self] event in
             if let positionEvent = event as? MPChangePlaybackPositionCommandEvent {
                 self?.seek(to: positionEvent.positionTime)
@@ -298,13 +289,21 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
     }
 
-    // MARK: - Playback & Queue Management
-    func play(song: Song, inQueue newQueue: [Song]? = nil, contextName: String? = nil, recordPrevious: Bool = true) {
+    // MARK: - Playback & Dual-Player Crossfade Engine
+    func play(song: Song, inQueue newQueue: [Song]? = nil, contextName: String? = nil, recordPrevious: Bool = true, crossfadeDuration: Double = 0) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async {
+                self.play(song: song, inQueue: newQueue, contextName: contextName, recordPrevious: recordPrevious, crossfadeDuration: crossfadeDuration)
+            }
+            return
+        }
+
         ensureWebViewAttached()
         setupAudioSession()
-        fadeTimer?.invalidate()
+        fadeInTimer?.invalidate()
         isTransitioningTrack = false
         hasHandedOffWebStreamToNative = false
+        isPreloadingNext = false
 
         let loadToken = UUID()
         activeLoadToken = loadToken
@@ -331,6 +330,30 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             currentIndex = idx
         }
 
+        // Handle outgoing player: either smooth overlapping crossfade or instant clean teardown
+        if crossfadeDuration > 0.5, usingNativePlayer, let outgoing = avPlayer {
+            if let token = timeObserverToken {
+                outgoing.removeTimeObserver(token)
+                timeObserverToken = nil
+            }
+            playerItemStatusObserver?.invalidate()
+            playerItemStatusObserver = nil
+
+            // Stop any previously fading player
+            fadeOutTimer?.invalidate()
+            fadingOutPlayer?.pause()
+            fadingOutPlayer = outgoing
+            avPlayer = nil
+            startFadeOut(player: outgoing, duration: crossfadeDuration)
+        } else {
+            stopAllPlayersCleanly()
+        }
+
+        if webViewActive {
+            webViewActive = false
+            webView.load(URLRequest(url: URL(string: "about:blank")!))
+        }
+
         currentSong = song
         currentStreamURL = nil
         isPlaying = true
@@ -339,22 +362,33 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         activeSongPlayStartTime = Date()
         lastRecordedPlaySongId = nil
 
-        avPlayer?.pause()
-        webView.load(URLRequest(url: URL(string: "about:blank")!))
         updateNowPlayingInfo(song: song)
-        sendDiscordRichPresence(song: song)
+        DiscordRPCManager.shared.updatePresence(song: song, isPlaying: true, elapsed: 0, duration: 0)
+        sendDiscordWebhookIfConfigured(song: song)
         NotificationCenter.default.post(name: .nowPlayingUpdated, object: song)
         NotificationCenter.default.post(name: .playbackStateChanged, object: nil)
         NotificationCenter.default.post(name: .queueUpdated, object: nil)
 
-        // 1. Instant Offline Local File Playback (Downloaded or Local Import)
+        // 1. Instant Offline Local File Playback
         if let localURL = DownloadManager.shared.localFileURL(for: song.id) {
-            startNativeAVPlayer(with: localURL, headers: nil, startAt: 0, fallbackSong: nil, loadToken: loadToken)
+            startNativeAVPlayer(with: localURL, headers: nil, startAt: 0, fallbackSong: nil, loadToken: loadToken, fadeInDuration: crossfadeDuration)
             return
         }
 
-        // 2. PRIMARY ONLINE ENGINE: Resolve direct native audio/HLS stream via YouTube iOS InnerTube API.
-        // Plays 100% natively in AVPlayer so background & lock-screen playback NEVER pauses on iOS!
+        // 2. Instant Preloaded Stream URL (Zero freeze / seamless crossfade!)
+        if preloadedSongId == song.id, let readyURL = preloadedURL {
+            let readyHeaders = preloadedHeaders
+            preloadedSongId = nil
+            preloadedURL = nil
+            preloadedHeaders = [:]
+            currentStreamURL = readyURL
+            if let ua = readyHeaders["User-Agent"] { currentStreamUserAgent = ua }
+            NotificationCenter.default.post(name: .streamURLResolved, object: readyURL)
+            startNativeAVPlayer(with: readyURL, headers: readyHeaders, startAt: 0, fallbackSong: song, loadToken: loadToken, fadeInDuration: crossfadeDuration)
+            return
+        }
+
+        // 3. Resolve Native InnerTube Stream URL asynchronously (never blocks main thread)
         resolveNativeStreamURL(for: song) { [weak self] resolvedURL, headers in
             guard let self = self, self.activeLoadToken == loadToken else { return }
             if let streamURL = resolvedURL {
@@ -363,10 +397,98 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                     self.currentStreamUserAgent = ua
                 }
                 NotificationCenter.default.post(name: .streamURLResolved, object: streamURL)
-                self.startNativeAVPlayer(with: streamURL, headers: headers, startAt: 0, fallbackSong: song, loadToken: loadToken)
+                self.startNativeAVPlayer(with: streamURL, headers: headers, startAt: 0, fallbackSong: song, loadToken: loadToken, fadeInDuration: crossfadeDuration)
             } else {
-                // 3. Fallback: Load in hidden WKWebView, then immediately hand off direct stream URL to AVPlayer
                 self.startWebViewFallback(for: song, loadToken: loadToken)
+            }
+        }
+    }
+
+    private func stopAllPlayersCleanly() {
+        fadeInTimer?.invalidate()
+        fadeOutTimer?.invalidate()
+        if let token = timeObserverToken {
+            avPlayer?.removeTimeObserver(token)
+            timeObserverToken = nil
+        }
+        playerItemStatusObserver?.invalidate()
+        playerItemStatusObserver = nil
+        avPlayer?.pause()
+        avPlayer = nil
+        fadingOutPlayer?.pause()
+        fadingOutPlayer = nil
+    }
+
+    private func startFadeOut(player: AVPlayer, duration: Double) {
+        fadeOutTimer?.invalidate()
+        let startVol = player.volume
+        let steps = max(8, Int(duration * 15))
+        var step = 0
+        let interval = duration / Double(steps)
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self, weak player] t in
+            guard let player = player else {
+                t.invalidate()
+                return
+            }
+            step += 1
+            let progress = Float(step) / Float(steps)
+            player.volume = max(0.0, startVol * (1.0 - min(1.0, progress)))
+            if step >= steps {
+                t.invalidate()
+                player.pause()
+                if self?.fadingOutPlayer === player {
+                    self?.fadingOutPlayer = nil
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        fadeOutTimer = timer
+    }
+
+    private func startFadeIn(player: AVPlayer, targetVolume: Float, duration: Double) {
+        fadeInTimer?.invalidate()
+        player.volume = 0.0
+        let steps = max(8, Int(duration * 15))
+        var step = 0
+        let interval = duration / Double(steps)
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak player] t in
+            guard let player = player else {
+                t.invalidate()
+                return
+            }
+            step += 1
+            let progress = Float(step) / Float(steps)
+            player.volume = targetVolume * min(1.0, progress)
+            if step >= steps {
+                t.invalidate()
+                player.volume = targetVolume
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        fadeInTimer = timer
+    }
+
+    private func peekNextSongForPreload() -> Song? {
+        if let first = upNextQueue.first { return first }
+        guard !queue.isEmpty else { return nil }
+        if shuffleMode == .off {
+            if currentIndex + 1 < queue.count { return queue[currentIndex + 1] }
+            if repeatMode == .all { return queue[0] }
+        }
+        return nil
+    }
+
+    private func preloadNextTrackIfNeeded() {
+        guard !isPreloadingNext, let nextSong = peekNextSongForPreload() else { return }
+        if preloadedSongId == nextSong.id || DownloadManager.shared.localFileURL(for: nextSong.id) != nil { return }
+        isPreloadingNext = true
+        resolveNativeStreamURL(for: nextSong) { [weak self] url, headers in
+            guard let self = self else { return }
+            self.isPreloadingNext = false
+            if let url = url {
+                self.preloadedSongId = nextSong.id
+                self.preloadedURL = url
+                self.preloadedHeaders = headers
             }
         }
     }
@@ -416,7 +538,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             let muxed = streamingData["formats"] as? [[String: Any]] ?? []
             let allFormats = adaptive + muxed
 
-            // Respect user's Audio Quality / Data Saver preference
             let quality = AudioSettingsManager.shared.audioQuality
             let preferredItags: [Int]
             if quality == "Low" {
@@ -436,7 +557,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 }
             }
 
-            // Fallback to native HLS manifest (AVPlayer supports HLS natively in background!)
             if let hlsStr = streamingData["hlsManifestUrl"] as? String,
                let hlsURL = URL(string: hlsStr) {
                 DispatchQueue.main.async { completion(hlsURL, headers) }
@@ -450,6 +570,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private func startWebViewFallback(for song: Song, loadToken: UUID) {
         guard activeLoadToken == loadToken else { return }
         usingNativePlayer = false
+        webViewActive = true
         currentStreamUserAgent = webUserAgent
         silentKeepAlivePlayer?.play()
         if let url = URL(string: "https://m.youtube.com/watch?v=\(song.id)") {
@@ -475,11 +596,11 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             }
             DispatchQueue.main.async {
                 guard self.activeLoadToken == token else { return }
-                // Stop WebView playback cleanly before native AVPlayer takes over
                 self.webView.evaluateJavaScript("let v = document.querySelector('video'); if(v) { v.pause(); v.muted = true; }", completionHandler: nil)
                 self.webView.load(URLRequest(url: URL(string: "about:blank")!))
+                self.webViewActive = false
                 self.silentKeepAlivePlayer?.pause()
-                self.startNativeAVPlayer(with: streamURL, headers: headers, startAt: seekTime, fallbackSong: nil, loadToken: token)
+                self.startNativeAVPlayer(with: streamURL, headers: headers, startAt: seekTime, fallbackSong: nil, loadToken: token, fadeInDuration: 0)
             }
         }
     }
@@ -536,7 +657,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
     }
 
-    private func startNativeAVPlayer(with url: URL, headers: [String: String]?, startAt: Double, fallbackSong: Song?, loadToken: UUID) {
+    private func startNativeAVPlayer(with url: URL, headers: [String: String]?, startAt: Double, fallbackSong: Song?, loadToken: UUID, fadeInDuration: Double) {
         guard activeLoadToken == loadToken else { return }
         usingNativePlayer = true
         silentKeepAlivePlayer?.pause()
@@ -558,7 +679,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         let playerItem = AVPlayerItem(asset: asset)
         playerItem.preferredForwardBufferDuration = 12.0
 
-        // Automatic fallback to WebView if native stream URL returns HTTP 403/error
         playerItemStatusObserver = playerItem.observe(\.status, options: [.new]) { [weak self] item, _ in
             guard let self = self, self.activeLoadToken == loadToken else { return }
             if item.status == .failed, let fbSong = fallbackSong {
@@ -568,31 +688,32 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             }
         }
 
-        avPlayer = AVPlayer(playerItem: playerItem)
-        avPlayer?.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
-        avPlayer?.automaticallyWaitsToMinimizeStalling = true
+        let newPlayer = AVPlayer(playerItem: playerItem)
+        newPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        newPlayer.automaticallyWaitsToMinimizeStalling = true
+        avPlayer = newPlayer
 
-        let crossfade = AudioSettingsManager.shared.crossfadeSeconds
         let targetVolume = targetPlaybackVolume()
-        avPlayer?.volume = (crossfade > 0 && startAt == 0) ? 0.05 : targetVolume
+        newPlayer.volume = fadeInDuration > 0.5 ? 0.0 : targetVolume
 
         if startAt > 0.5 {
             let cm = CMTime(seconds: startAt, preferredTimescale: 600)
-            avPlayer?.seek(to: cm)
+            newPlayer.seek(to: cm)
         }
 
         if isPlaying {
-            avPlayer?.play()
-            avPlayer?.rate = AudioSettingsManager.shared.playbackSpeed
-            if crossfade > 0 && startAt == 0 {
-                rampVolume(from: 0.05, to: targetVolume, duration: min(crossfade * 0.5, 3.0))
+            newPlayer.play()
+            newPlayer.rate = AudioSettingsManager.shared.playbackSpeed
+            if fadeInDuration > 0.5 {
+                startFadeIn(player: newPlayer, targetVolume: targetVolume, duration: fadeInDuration)
             }
         }
 
         let interval = CMTime(seconds: 0.1, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-        timeObserverToken = avPlayer?.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+        timeObserverToken = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             guard let self = self,
-                  let item = self.avPlayer?.currentItem else { return }
+                  self.avPlayer === newPlayer,
+                  let item = newPlayer.currentItem else { return }
             let cTime = CMTimeGetSeconds(time)
             let dur = CMTimeGetSeconds(item.duration)
             if !cTime.isNaN && !dur.isNaN && dur > 0 {
@@ -602,12 +723,22 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     }
 
     private func handleProgressTick(currentTime cTime: Double, duration dur: Double) {
+        let hadZeroDuration = (self.duration <= 0 && dur > 0)
         self.currentTime = cTime
         self.duration = dur
+
+        if hadZeroDuration, let song = currentSong {
+            DiscordRPCManager.shared.updatePresence(song: song, isPlaying: isPlaying, elapsed: cTime, duration: dur)
+        }
 
         if cTime >= 15.0, let song = currentSong, lastRecordedPlaySongId != song.id {
             lastRecordedPlaySongId = song.id
             LibraryStore.shared.recordPlay(song: song, listenedSeconds: dur > 0 ? dur : 180.0)
+        }
+
+        // Preload next track 15 seconds before the end so transition & crossfade are instant
+        if (dur - cTime) <= 15.0 && (dur - cTime) > 2.0 {
+            preloadNextTrackIfNeeded()
         }
 
         let timeData: [String: Double] = ["currentTime": cTime, "duration": dur]
@@ -619,43 +750,22 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? Double(AudioSettingsManager.shared.playbackSpeed) : 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
 
+        // TRUE OVERLAPPING CROSSFADE: start next track while current track fades out!
         let crossfade = AudioSettingsManager.shared.crossfadeSeconds
         if crossfade > 0.5,
+           usingNativePlayer,
            dur > crossfade + 3.0,
            (dur - cTime) <= crossfade,
            repeatMode != .one,
            !isTransitioningTrack,
            !AudioSettingsManager.shared.sleepAtEndOfTrack {
             isTransitioningTrack = true
-            rampVolume(from: targetPlaybackVolume(), to: 0.02, duration: min(crossfade * 0.85, max(0.5, dur - cTime))) { [weak self] in
-                self?.skipNext()
-            }
+            skipNext(withCrossfade: min(crossfade, max(1.0, dur - cTime)))
         }
     }
 
     private func targetPlaybackVolume() -> Float {
         return AudioSettingsManager.shared.isAudioNormalizationEnabled ? 0.85 : 1.0
-    }
-
-    private func rampVolume(from startVol: Float, to endVol: Float, duration: Double, completion: (() -> Void)? = nil) {
-        fadeTimer?.invalidate()
-        let steps = max(4, Int(duration * 12))
-        var step = 0
-        let interval = duration / Double(steps)
-        fadeTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] timer in
-            guard let self = self else {
-                timer.invalidate()
-                return
-            }
-            step += 1
-            let progress = Float(step) / Float(steps)
-            let vol = startVol + (endVol - startVol) * min(1.0, progress)
-            self.setPlayerVolume(vol)
-            if step >= steps {
-                timer.invalidate()
-                completion?()
-            }
-        }
     }
 
     private func setPlayerVolume(_ volume: Float) {
@@ -668,17 +778,30 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     }
 
     func fadeOutAndPause() {
-        rampVolume(from: targetPlaybackVolume(), to: 0.0, duration: 2.0) { [weak self] in
-            self?.pause()
-            self?.setPlayerVolume(self?.targetPlaybackVolume() ?? 1.0)
+        guard let player = avPlayer, usingNativePlayer else {
+            pause()
+            return
         }
+        let startVol = player.volume
+        let steps = 20
+        var step = 0
+        fadeOutTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self, weak player] t in
+            step += 1
+            player?.volume = max(0.0, startVol * (1.0 - Float(step) / Float(steps)))
+            if step >= steps {
+                t.invalidate()
+                self?.pause()
+                player?.volume = self?.targetPlaybackVolume() ?? 1.0
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        fadeOutTimer = timer
     }
 
     func applyPlaybackSpeed(_ speed: Float) {
         if usingNativePlayer {
-            if isPlaying {
-                avPlayer?.rate = speed
-            }
+            if isPlaying { avPlayer?.rate = speed }
         } else {
             webView.evaluateJavaScript("let v = document.querySelector('video'); if(v) { v.playbackRate = \(speed); }", completionHandler: nil)
         }
@@ -692,8 +815,13 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         applyPlaybackSpeed(AudioSettingsManager.shared.playbackSpeed)
     }
 
-    @objc private func avPlayerDidFinish() {
+    @objc private func avPlayerDidFinish(_ notification: Notification) {
         guard usingNativePlayer else { return }
+        // Ignore end notification from an outgoing crossfading player!
+        if let finishedItem = notification.object as? AVPlayerItem,
+           finishedItem !== avPlayer?.currentItem {
+            return
+        }
         handleTrackCompleted()
     }
 
@@ -712,14 +840,18 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 resume()
             }
         } else {
-            skipNext()
+            skipNext(withCrossfade: 0)
         }
     }
 
     @objc func skipNext() {
+        skipNext(withCrossfade: 0)
+    }
+
+    func skipNext(withCrossfade crossfade: Double) {
         if !upNextQueue.isEmpty {
             let nextPriority = upNextQueue.removeFirst()
-            play(song: nextPriority)
+            play(song: nextPriority, crossfadeDuration: crossfade)
             return
         }
 
@@ -733,16 +865,16 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 attempts += 1
             }
             currentIndex = nextIdx
-            play(song: queue[currentIndex])
+            play(song: queue[currentIndex], crossfadeDuration: crossfade)
             return
         }
 
         if currentIndex + 1 < queue.count {
             currentIndex += 1
-            play(song: queue[currentIndex])
+            play(song: queue[currentIndex], crossfadeDuration: crossfade)
         } else if repeatMode == .all {
             currentIndex = 0
-            play(song: queue[currentIndex])
+            play(song: queue[currentIndex], crossfadeDuration: crossfade)
         } else if AudioSettingsManager.shared.isAutoplayEnabled, let seedSong = currentSong {
             YouTubeManager.shared.fetchRelatedSongs(for: seedSong) { [weak self] related in
                 guard let self = self else { return }
@@ -751,7 +883,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 if let first = fresh.first {
                     self.queue.append(contentsOf: fresh)
                     self.currentIndex = self.queue.firstIndex(of: first) ?? (self.queue.count - fresh.count)
-                    self.play(song: first)
+                    self.play(song: first, crossfadeDuration: crossfade)
                 } else {
                     self.pause()
                 }
@@ -785,11 +917,13 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     func pause() {
         isPlaying = false
         silentKeepAlivePlayer?.pause()
+        fadingOutPlayer?.pause()
         if usingNativePlayer {
             avPlayer?.pause()
         } else {
             webView.evaluateJavaScript("document.querySelector('video')?.pause();", completionHandler: nil)
         }
+        DiscordRPCManager.shared.updatePresence(song: currentSong, isPlaying: false, elapsed: currentTime, duration: duration)
         var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [String: Any]()
         nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
@@ -808,6 +942,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             silentKeepAlivePlayer?.play()
             webView.evaluateJavaScript("let v = document.querySelector('video'); if(v) { v.playbackRate = \(speed); v.play(); }", completionHandler: nil)
         }
+        DiscordRPCManager.shared.updatePresence(song: currentSong, isPlaying: true, elapsed: currentTime, duration: duration)
         var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [String: Any]()
         nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = Double(speed)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
@@ -823,6 +958,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         } else {
             webView.evaluateJavaScript("let v = document.querySelector('video'); if(v) { v.currentTime = \(clamped); }", completionHandler: nil)
         }
+        DiscordRPCManager.shared.updatePresence(song: currentSong, isPlaying: isPlaying, elapsed: clamped, duration: duration)
         var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [String: Any]()
         nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = clamped
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
@@ -856,7 +992,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        guard !usingNativePlayer else { return }
+        guard !usingNativePlayer, webViewActive else { return }
         let loopBool = repeatMode == .one ? "true" : "false"
         let speed = AudioSettingsManager.shared.playbackSpeed
         let vol = targetPlaybackVolume()
@@ -885,7 +1021,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard !usingNativePlayer, message.name == "timeObserver" else { return }
+        guard !usingNativePlayer, webViewActive, message.name == "timeObserver" else { return }
 
         if let msgString = message.body as? String, msgString == "TRACK_ENDED" {
             handleTrackCompleted()
@@ -902,7 +1038,6 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                self.currentStreamURL != url {
                 self.currentStreamURL = url
                 NotificationCenter.default.post(name: .streamURLResolved, object: url)
-                // Immediately hand off WebView stream to native AVPlayer for rock-solid background playback
                 handoffWebStreamToNativeAVPlayer(streamURL: url, seekTime: cTime)
                 return
             }
@@ -913,10 +1048,11 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
     }
 
-    func sendDiscordRichPresence(song: Song) {
+    private func sendDiscordWebhookIfConfigured(song: Song) {
         guard !AudioSettingsManager.shared.isPrivateSession else { return }
         guard !song.isLocalImport,
               let webhookUrlString = UserDefaults.standard.string(forKey: "DiscordWebhook"),
+              !webhookUrlString.isEmpty,
               let url = URL(string: webhookUrlString) else { return }
 
         var request = URLRequest(url: url)
@@ -928,7 +1064,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             "description": "**Artist:** \(song.artist)\n[Listen on YouTube Music](https://music.youtube.com/watch?v=\(song.id))",
             "color": 1947988,
             "thumbnail": ["url": song.coverUrl ?? ""],
-            "footer": ["text": "Freqa iOS • Rich Presence"]
+            "footer": ["text": "Freqa iOS"]
         ]
 
         let payload: [String: Any] = [
@@ -945,11 +1081,12 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         var nowPlayingInfo = [String: Any]()
         nowPlayingInfo[MPMediaItemPropertyTitle] = song.title
         nowPlayingInfo[MPMediaItemPropertyArtist] = song.artist
+        if let album = song.album { nowPlayingInfo[MPMediaItemPropertyAlbumTitle] = album }
         nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = Double(AudioSettingsManager.shared.playbackSpeed)
         nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
 
-        ImageLoader.shared.fetchImage(urlString: song.coverUrl, size: 600) { [weak self] image in
+        ImageLoader.shared.fetchImage(song: song, size: 600) { [weak self] image in
             guard let image = image, self?.currentSong?.id == songId else { return }
             var currentInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? nowPlayingInfo
             let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in return image }

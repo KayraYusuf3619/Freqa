@@ -6,6 +6,7 @@ struct Song: Codable, Equatable, Hashable {
     let id: String
     let title: String
     let artist: String
+    var album: String?
     let coverUrl: String?
     var duration: String?
     var isDownloaded: Bool = false
@@ -15,13 +16,14 @@ struct Song: Codable, Equatable, Hashable {
     var addedAt: Date?
 
     enum CodingKeys: String, CodingKey {
-        case id, title, artist, coverUrl, duration, isDownloaded, isLiked, localFilePath, isLocalImport, addedAt
+        case id, title, artist, album, coverUrl, duration, isDownloaded, isLiked, localFilePath, isLocalImport, addedAt
     }
 
     init(
         id: String,
         title: String,
         artist: String,
+        album: String? = nil,
         coverUrl: String?,
         duration: String? = nil,
         isDownloaded: Bool = false,
@@ -33,6 +35,7 @@ struct Song: Codable, Equatable, Hashable {
         self.id = id
         self.title = title
         self.artist = artist
+        self.album = album
         self.coverUrl = coverUrl
         self.duration = duration
         self.isDownloaded = isDownloaded
@@ -47,6 +50,7 @@ struct Song: Codable, Equatable, Hashable {
         id = try container.decode(String.self, forKey: .id)
         title = try container.decode(String.self, forKey: .title)
         artist = try container.decode(String.self, forKey: .artist)
+        album = try container.decodeIfPresent(String.self, forKey: .album)
         coverUrl = try container.decodeIfPresent(String.self, forKey: .coverUrl)
         duration = try container.decodeIfPresent(String.self, forKey: .duration)
         isDownloaded = try container.decodeIfPresent(Bool.self, forKey: .isDownloaded) ?? false
@@ -54,6 +58,11 @@ struct Song: Codable, Equatable, Hashable {
         localFilePath = try container.decodeIfPresent(String.self, forKey: .localFilePath)
         isLocalImport = try container.decodeIfPresent(Bool.self, forKey: .isLocalImport) ?? false
         addedAt = try container.decodeIfPresent(Date.self, forKey: .addedAt)
+    }
+
+    var fallbackThumbnailUrl: String? {
+        guard !isLocalImport, id.count == 11 else { return nil }
+        return "https://i.ytimg.com/vi/\(id)/hqdefault.jpg"
     }
 
     static func == (lhs: Song, rhs: Song) -> Bool {
@@ -173,19 +182,21 @@ enum RepeatMode: Int {
 enum ShuffleMode: Int {
     case off = 0
     case normal = 1
-    case smart = 2 // Spotify Smart Shuffle: weaves recommended songs into the queue
+    case smart = 2
 }
 
 enum LibrarySortOption: Int, CaseIterable {
     case recent = 0
     case titleAZ = 1
     case artistAZ = 2
+    case albumAZ = 3
 
     var title: String {
         switch self {
-        case .recent: return "Recently Added"
+        case .recent: return "Default / Recently Added"
         case .titleAZ: return "Title (A–Z)"
         case .artistAZ: return "Artist (A–Z)"
+        case .albumAZ: return "Album (A–Z)"
         }
     }
 }

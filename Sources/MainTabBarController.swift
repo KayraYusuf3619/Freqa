@@ -154,7 +154,7 @@ class MainTabBarController: UITabBarController {
         updatePlayButtonUI()
         updateLikeButtonUI()
         ImageLoader.shared.load(
-            urlString: song.coverUrl,
+            song: song,
             size: 120,
             into: coverImageView,
             placeholder: UIImage(systemName: "music.note")

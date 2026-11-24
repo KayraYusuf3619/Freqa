@@ -255,7 +255,7 @@ class HomeSongCell: UICollectionViewCell {
         titleLabel.text = song.title
         artistLabel.text = song.artist
         ImageLoader.shared.load(
-            urlString: song.coverUrl,
+            song: song,
             size: 300,
             into: coverImageView,
             placeholder: UIImage(systemName: "music.note")

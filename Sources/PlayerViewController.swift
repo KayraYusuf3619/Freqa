@@ -351,7 +351,7 @@ class PlayerViewController: UIViewController {
         updateSleepTimerUI()
         updateSpeedAndEQUI()
 
-        ImageLoader.shared.fetchImage(urlString: song.coverUrl, size: 800) { [weak self] image in
+        ImageLoader.shared.fetchImage(song: song, size: 800) { [weak self] image in
             guard let self = self, self.song?.id == song.id else { return }
             self.coverImageView.image = image ?? UIImage(systemName: "music.note")
             self.backgroundImageView.image = image
@@ -471,11 +471,8 @@ class PlayerViewController: UIViewController {
         guard let song = song else { return }
         let lyricsVC = LyricsViewController()
         lyricsVC.song = song
-        lyricsVC.modalPresentationStyle = .pageSheet
-        if let sheet = lyricsVC.sheetPresentationController {
-            sheet.detents = [.medium(), .large()]
-            sheet.prefersGrabberVisible = true
-        }
+        lyricsVC.modalPresentationStyle = .fullScreen
+        lyricsVC.modalTransitionStyle = .coverVertical
         present(lyricsVC, animated: true)
     }
 

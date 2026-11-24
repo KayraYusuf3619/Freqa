@@ -37,6 +37,22 @@ class YouTubeManager {
         }
     }
 
+    /// Safely normalizes thumbnail URLs without corrupting i.ytimg.com query parameters.
+    private func safeCoverUrl(from rawUrl: String?, videoId: String?, targetSize: Int = 600) -> String? {
+        if var raw = rawUrl?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            if raw.hasPrefix("//") { raw = "https:" + raw }
+            if raw.contains("googleusercontent.com") || raw.contains("ggpht.com") {
+                let base = raw.components(separatedBy: "=").first ?? raw
+                return "\(base)=w\(targetSize)-h\(targetSize)-l90-rj"
+            }
+            return raw
+        }
+        if let vid = videoId, vid.count == 11 {
+            return "https://i.ytimg.com/vi/\(vid)/hqdefault.jpg"
+        }
+        return nil
+    }
+
     // MARK: - Search Music & Playlists
     func searchMusic(query: String, completion: @escaping ([Song]) -> Void) {
         guard let url = URL(string: "\(origin)/youtubei/v1/search") else {
@@ -87,7 +103,7 @@ class YouTubeManager {
         }.resume()
     }
 
-    // MARK: - Related Songs / Song Radio / Autoplay (Spotify Radio & Smart Shuffle)
+    // MARK: - Related Songs / Song Radio / Autoplay
     func fetchRelatedSongs(for song: Song, completion: @escaping ([Song]) -> Void) {
         guard !song.isLocalImport else {
             searchMusic(query: "\(song.artist) \(song.title) mix", completion: completion)
@@ -113,7 +129,6 @@ class YouTubeManager {
                 related = self.parseUpNextSongs(from: json).filter { $0.id != song.id }
             }
             if related.isEmpty {
-                // Fallback to artist-based search
                 self.searchMusic(query: "\(song.artist) songs") { fallback in
                     completion(fallback.filter { $0.id != song.id })
                 }
@@ -137,16 +152,13 @@ class YouTubeManager {
                     let title = ((item["title"] as? [String: Any])?["runs"] as? [[String: Any]])?.first?["text"] as? String ?? "Unknown"
                     let artistRuns = ((item["longBylineText"] as? [String: Any])?["runs"] as? [[String: Any]])
                         ?? ((item["shortBylineText"] as? [String: Any])?["runs"] as? [[String: Any]]) ?? []
-                    let artist = extractCleanArtist(from: artistRuns)
-                    var coverUrl: String?
-                    if let thumbs = (item["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]],
-                       let best = thumbs.last?["url"] as? String {
-                        coverUrl = (best.components(separatedBy: "=").first ?? best) + "=w1000-h1000"
-                    }
+                    let (artist, album) = extractArtistAndAlbum(from: artistRuns)
+                    let thumbs = (item["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]]
+                    let coverUrl = safeCoverUrl(from: thumbs?.last?["url"] as? String, videoId: vid, targetSize: 600)
                     let duration = ((item["lengthText"] as? [String: Any])?["runs"] as? [[String: Any]])?.first?["text"] as? String
                     let downloaded = DownloadManager.shared.isSongDownloaded(vid)
                     let liked = LibraryStore.shared.isLiked(vid)
-                    songs.append(Song(id: vid, title: title, artist: artist, coverUrl: coverUrl, duration: duration, isDownloaded: downloaded, isLiked: liked, localFilePath: downloaded ? "\(vid).m4a" : nil))
+                    songs.append(Song(id: vid, title: title, artist: artist, album: album, coverUrl: coverUrl, duration: duration, isDownloaded: downloaded, isLiked: liked, localFilePath: downloaded ? "\(vid).m4a" : nil))
                 }
                 for val in dict.values { walk(val) }
             } else if let arr = node as? [Any] {
@@ -310,12 +322,11 @@ class YouTubeManager {
         var allResults: [LyricSearchResult] = []
         let group = DispatchGroup()
 
-        // 1. LRCLIB Search
         group.enter()
         if let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
            let url = URL(string: "https://lrclib.net/api/search?q=\(encoded)") {
             var req = URLRequest(url: url)
-            req.setValue("Freqa-iOS/2.1", forHTTPHeaderField: "User-Agent")
+            req.setValue("Freqa-iOS/2.2", forHTTPHeaderField: "User-Agent")
             URLSession.shared.dataTask(with: req) { data, _, _ in
                 var localBatch: [LyricSearchResult] = []
                 if let data = data,
@@ -344,7 +355,6 @@ class YouTubeManager {
             group.leave()
         }
 
-        // 2. NetEase Search
         group.enter()
         searchNetEaseCandidates(query: query) { netEaseResults in
             self.syncQueue.async {
@@ -381,7 +391,7 @@ class YouTubeManager {
         }
 
         var request = URLRequest(url: url)
-        request.setValue("Freqa-iOS/2.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("Freqa-iOS/2.2", forHTTPHeaderField: "User-Agent")
 
         URLSession.shared.dataTask(with: request) { data, _, _ in
             guard let data = data,
@@ -481,7 +491,6 @@ class YouTubeManager {
         }.resume()
     }
 
-    // MARK: - Word-by-Word LRC Parser & Interpolator
     func parseLRCWithWordSync(_ lrcString: String) -> [LyricLine] {
         var rawLines: [(time: Double, text: String, inlineWords: [LyricWord])] = []
         let lines = lrcString.components(separatedBy: "\n")
@@ -648,9 +657,10 @@ class YouTubeManager {
     }
 
     // MARK: - Parsers
-    private func extractCleanArtist(from runs: [[String: Any]]) -> String {
-        let ignoredWords: Set<String> = ["song", "video", "album", "single", "ep", "•", "explicit", "views", "likes"]
+    private func extractArtistAndAlbum(from runs: [[String: Any]]) -> (artist: String, album: String?) {
+        let ignoredWords: Set<String> = ["song", "video", "album", "single", "ep", "•", "explicit", "views", "likes", "&", ","]
         var candidates: [String] = []
+        var explicitAlbum: String?
 
         for run in runs {
             guard let text = (run["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -659,9 +669,21 @@ class YouTubeManager {
             if ignoredWords.contains(lower) { continue }
             if lower.contains("views") || lower.contains("plays") || lower.contains("subscribers") { continue }
             if text.range(of: "^\\d{1,2}:\\d{2}(:\\d{2})?$", options: .regularExpression) != nil { continue }
+            if text.range(of: "^\\d{4}$", options: .regularExpression) != nil { continue }
+
+            // Check if navigation endpoint points to an album browseId (MPREb_...)
+            if let nav = run["navigationEndpoint"] as? [String: Any],
+               let browse = nav["browseEndpoint"] as? [String: Any],
+               let bid = browse["browseId"] as? String,
+               bid.hasPrefix("MPRE") {
+                explicitAlbum = text
+                continue
+            }
             candidates.append(text)
         }
-        return candidates.first ?? "Unknown Artist"
+        let artist = candidates.first ?? "Unknown Artist"
+        let album = explicitAlbum ?? (candidates.count > 1 ? candidates[1] : nil)
+        return (artist, album)
     }
 
     private func parseSongs(from json: Any) -> [Song] {
@@ -674,7 +696,8 @@ class YouTubeManager {
                     var videoId: String?
                     var title = "Unknown"
                     var artist = "Unknown Artist"
-                    var coverUrl: String?
+                    var album: String?
+                    var rawThumbUrl: String?
 
                     func findId(in subNode: Any) -> String? {
                         if let d = subNode as? [String: Any] {
@@ -695,27 +718,39 @@ class YouTubeManager {
                         }
                         if flexColumns.count > 1,
                            let subtitleRuns = ((flexColumns[1]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any])?["text"] as? [String: Any])?["runs"] as? [[String: Any]] {
-                            artist = extractCleanArtist(from: subtitleRuns)
+                            let parsed = extractArtistAndAlbum(from: subtitleRuns)
+                            artist = parsed.artist
+                            album = parsed.album
+                        }
+                        if album == nil && flexColumns.count > 2,
+                           let albumRuns = ((flexColumns[2]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any])?["text"] as? [String: Any])?["runs"] as? [[String: Any]],
+                           let albumText = albumRuns.first?["text"] as? String, !albumText.isEmpty {
+                            album = albumText
                         }
                     } else if let titleRuns = (item["title"] as? [String: Any])?["runs"] as? [[String: Any]],
                               let first = titleRuns.first?["text"] as? String {
                         title = first
                         if let subRuns = (item["subtitle"] as? [String: Any])?["runs"] as? [[String: Any]] {
-                            artist = extractCleanArtist(from: subRuns)
+                            let parsed = extractArtistAndAlbum(from: subRuns)
+                            artist = parsed.artist
+                            album = parsed.album
                         }
                     }
 
-                    if let thumbnailObj = (item["thumbnail"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any] ?? item["thumbnailRenderer"] as? [String: Any],
+                    if let thumbnailObj = (item["thumbnail"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any]
+                        ?? (item["thumbnailRenderer"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any]
+                        ?? item["thumbnailRenderer"] as? [String: Any],
                        let thumbs = (thumbnailObj["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]],
                        let bestThumb = thumbs.last?["url"] as? String {
-                        coverUrl = (bestThumb.components(separatedBy: "=").first ?? bestThumb) + "=w1000-h1000"
+                        rawThumbUrl = bestThumb
                     }
 
                     if let vid = videoId, vid.count == 11, !seenIds.contains(vid) {
                         seenIds.insert(vid)
                         let downloaded = DownloadManager.shared.isSongDownloaded(vid)
                         let liked = LibraryStore.shared.isLiked(vid)
-                        songs.append(Song(id: vid, title: title, artist: artist, coverUrl: coverUrl, duration: nil, isDownloaded: downloaded, isLiked: liked, localFilePath: downloaded ? "\(vid).m4a" : nil))
+                        let coverUrl = safeCoverUrl(from: rawThumbUrl, videoId: vid, targetSize: 600)
+                        songs.append(Song(id: vid, title: title, artist: artist, album: album, coverUrl: coverUrl, duration: nil, isDownloaded: downloaded, isLiked: liked, localFilePath: downloaded ? "\(vid).m4a" : nil))
                     }
                 }
                 for value in dict.values { search(value) }
@@ -768,7 +803,7 @@ class YouTubeManager {
                     if let thumbnailObj = (item["thumbnailRenderer"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any] ?? (item["thumbnail"] as? [String: Any])?["musicThumbnailRenderer"] as? [String: Any],
                        let thumbs = (thumbnailObj["thumbnail"] as? [String: Any])?["thumbnails"] as? [[String: Any]],
                        let bestThumb = thumbs.last?["url"] as? String {
-                        coverUrl = (bestThumb.components(separatedBy: "=").first ?? bestThumb) + "=w600-h600"
+                        coverUrl = safeCoverUrl(from: bestThumb, videoId: nil, targetSize: 600)
                     }
 
                     if let bid = browseId, !seenIds.contains(bid) {
