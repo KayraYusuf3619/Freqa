@@ -753,12 +753,11 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     }
 
     private func handleProgressTick(currentTime cTime: Double, duration dur: Double) {
-        let hadZeroDuration = (self.duration <= 0 && dur > 0)
         self.currentTime = cTime
         self.duration = dur
 
-        if hadZeroDuration, let song = currentSong {
-            DiscordRPCManager.shared.updatePresence(song: song, isPlaying: isPlaying, elapsed: cTime, duration: dur)
+        if let song = currentSong {
+            DiscordRPCManager.shared.syncPlaybackTick(song: song, isPlaying: isPlaying, elapsed: cTime, duration: dur)
         }
 
         if cTime >= 15.0, let song = currentSong, lastRecordedPlaySongId != song.id {
@@ -835,6 +834,9 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [String: Any]()
         nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? Double(speed) : 0.0
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+        if isPlaying, let song = currentSong, duration > 1 {
+            DiscordRPCManager.shared.updatePresence(song: song, isPlaying: true, elapsed: currentTime, duration: duration)
+        }
     }
 
     func applyAudioSettings() {
@@ -859,7 +861,10 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
         if repeatMode == .one {
             if usingNativePlayer {
-                avPlayer?.seek(to: .zero)
+                avPlayer?.seek(to: .zero) { [weak self] _ in
+                    guard let self = self else { return }
+                    DiscordRPCManager.shared.updatePresence(song: self.currentSong, isPlaying: true, elapsed: 0, duration: self.duration)
+                }
                 avPlayer?.play()
                 avPlayer?.rate = AudioSettingsManager.shared.playbackSpeed
             } else {
@@ -983,12 +988,15 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         currentTime = clamped
         if usingNativePlayer {
             let cmTime = CMTime(seconds: clamped, preferredTimescale: 600)
-            avPlayer?.seek(to: cmTime)
+            avPlayer?.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                guard let self = self else { return }
+                DiscordRPCManager.shared.updatePresence(song: self.currentSong, isPlaying: self.isPlaying, elapsed: clamped, duration: self.duration)
+            }
         } else {
             webView.evaluateJavaScript("let v = document.querySelector('video'); if(v) { v.currentTime = \(clamped); }", completionHandler: nil)
+            DiscordRPCManager.shared.updatePresence(song: currentSong, isPlaying: isPlaying, elapsed: clamped, duration: duration)
         }
         FreqaTogetherManager.shared.notifyLocalSeek(to: clamped)
-        DiscordRPCManager.shared.updatePresence(song: currentSong, isPlaying: isPlaying, elapsed: clamped, duration: duration)
         var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [String: Any]()
         nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = clamped
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo

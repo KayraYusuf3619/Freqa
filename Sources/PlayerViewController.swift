@@ -60,10 +60,20 @@ class PlayerViewController: UIViewController {
     private var inlineLyrics: [LyricLine] = []
     private var inlineLyricIndex: Int = -1
 
+    private let aboutSongMetaLabel = UILabel()
     private let aboutSongBodyLabel = UILabel()
+    private let aboutSongShowMoreButton = UIButton(type: .system)
+    private var isAboutSongExpanded = false
+
     private let songDNAStack = UIStackView()
+    private let songDNAShowAllButton = UIButton(type: .system)
+    private var allSongCredits: [(name: String, roles: String, icon: String)] = []
+    private var isSongDNAExpanded = false
+
     private let artistCardNameLabel = UILabel()
     private let artistCardBioLabel = UILabel()
+    private let artistBioShowMoreButton = UIButton(type: .system)
+    private var isArtistBioExpanded = false
     private let artistFollowButton = UIButton(type: .system)
 
     override func viewDidLoad() {
@@ -475,12 +485,25 @@ class PlayerViewController: UIViewController {
         titleLbl.font = .systemFont(ofSize: 16, weight: .bold)
         titleLbl.textColor = .white
 
-        aboutSongBodyLabel.numberOfLines = 0
-        aboutSongBodyLabel.font = .systemFont(ofSize: 14, weight: .medium)
-        aboutSongBodyLabel.textColor = UIColor.white.withAlphaComponent(0.82)
+        aboutSongMetaLabel.numberOfLines = 0
+        aboutSongMetaLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        aboutSongMetaLabel.textColor = .spotifyGreen
+
+        aboutSongBodyLabel.numberOfLines = 4
+        aboutSongBodyLabel.font = .systemFont(ofSize: 14, weight: .regular)
+        aboutSongBodyLabel.textColor = UIColor.white.withAlphaComponent(0.84)
+
+        aboutSongShowMoreButton.setTitle("Show more", for: .normal)
+        aboutSongShowMoreButton.tintColor = .white
+        aboutSongShowMoreButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
+        aboutSongShowMoreButton.contentHorizontalAlignment = .leading
+        aboutSongShowMoreButton.isHidden = true
+        aboutSongShowMoreButton.addTarget(self, action: #selector(toggleAboutSongShowMore), for: .touchUpInside)
 
         card.addArrangedSubview(titleLbl)
+        card.addArrangedSubview(aboutSongMetaLabel)
         card.addArrangedSubview(aboutSongBodyLabel)
+        card.addArrangedSubview(aboutSongShowMoreButton)
         return card
     }
 
@@ -493,27 +516,24 @@ class PlayerViewController: UIViewController {
         titleLbl.textColor = .white
 
         let subLbl = UILabel()
-        subLbl.text = "Sonic profile & vibe breakdown"
+        subLbl.text = "Credits & contributors"
         subLbl.font = .systemFont(ofSize: 12, weight: .medium)
         subLbl.textColor = UIColor.white.withAlphaComponent(0.6)
 
         songDNAStack.axis = .vertical
-        songDNAStack.spacing = 10
+        songDNAStack.spacing = 12
 
-        let radioBtn = UIButton(type: .system)
-        radioBtn.setTitle("  Start Similar Song Radio", for: .normal)
-        radioBtn.setImage(UIImage(systemName: "dot.radiowaves.left.and.right"), for: .normal)
-        radioBtn.backgroundColor = UIColor.spotifyGreen.withAlphaComponent(0.22)
-        radioBtn.tintColor = .spotifyGreen
-        radioBtn.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
-        radioBtn.layer.cornerRadius = 14
-        radioBtn.heightAnchor.constraint(equalToConstant: 38).isActive = true
-        radioBtn.addTarget(self, action: #selector(startSongRadioTapped), for: .touchUpInside)
+        songDNAShowAllButton.setTitle("Show all credits", for: .normal)
+        songDNAShowAllButton.tintColor = .white
+        songDNAShowAllButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
+        songDNAShowAllButton.contentHorizontalAlignment = .leading
+        songDNAShowAllButton.isHidden = true
+        songDNAShowAllButton.addTarget(self, action: #selector(toggleSongDNAShowAll), for: .touchUpInside)
 
         card.addArrangedSubview(titleLbl)
         card.addArrangedSubview(subLbl)
         card.addArrangedSubview(songDNAStack)
-        card.addArrangedSubview(radioBtn)
+        card.addArrangedSubview(songDNAShowAllButton)
         return card
     }
 
@@ -538,9 +558,16 @@ class PlayerViewController: UIViewController {
         nameRow.axis = .horizontal
         nameRow.alignment = .center
 
-        artistCardBioLabel.numberOfLines = 5
+        artistCardBioLabel.numberOfLines = 4
         artistCardBioLabel.font = .systemFont(ofSize: 13.5, weight: .regular)
-        artistCardBioLabel.textColor = UIColor.white.withAlphaComponent(0.78)
+        artistCardBioLabel.textColor = UIColor.white.withAlphaComponent(0.80)
+
+        artistBioShowMoreButton.setTitle("Show more", for: .normal)
+        artistBioShowMoreButton.tintColor = .white
+        artistBioShowMoreButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
+        artistBioShowMoreButton.contentHorizontalAlignment = .leading
+        artistBioShowMoreButton.isHidden = true
+        artistBioShowMoreButton.addTarget(self, action: #selector(toggleArtistBioShowMore), for: .touchUpInside)
 
         let openArtistBtn = UIButton(type: .system)
         openArtistBtn.setTitle("View Artist Page", for: .normal)
@@ -552,8 +579,36 @@ class PlayerViewController: UIViewController {
         card.addArrangedSubview(headerLbl)
         card.addArrangedSubview(nameRow)
         card.addArrangedSubview(artistCardBioLabel)
+        card.addArrangedSubview(artistBioShowMoreButton)
         card.addArrangedSubview(openArtistBtn)
         return card
+    }
+
+    private func cleanTrackTitleForLookup(_ rawTitle: String) -> String {
+        var s = rawTitle
+        let patterns = [
+            "\\s*\\((Official|Music|Lyric|Audio|Visualizer|Live|HD|4K)[^)]*\\)",
+            "\\s*\\[(Official|Music|Lyric|Audio|Visualizer|Live|HD|4K)[^\\]]*\\]",
+            "\\s*\\((feat\\.|ft\\.|featuring)[^)]*\\)",
+            "\\s*\\[(feat\\.|ft\\.|featuring)[^\\]]*\\]"
+        ]
+        for pat in patterns {
+            if let regex = try? NSRegularExpression(pattern: pat, options: .caseInsensitive) {
+                s = regex.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+            }
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func extractFeaturedArtists(from title: String) -> [String] {
+        let pattern = "(?:feat\\.|ft\\.|featuring)\\s+([^\\)\\]\\-]+)"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+              let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
+              let range = Range(match.range(at: 1), in: title) else { return [] }
+        let raw = String(title[range])
+        return raw.components(separatedBy: CharacterSet(charactersIn: ",&"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 
     private func populateInfoCards(for song: Song) {
@@ -572,100 +627,464 @@ class PlayerViewController: UIViewController {
             }
         }
 
-        // 2. About the Song
-        let playCount = LibraryStore.shared.listeningHistory.filter { $0.songId == song.id }.count
-        let albumText = (song.album?.isEmpty == false) ? song.album! : "Single / Track"
-        let sourceText = DownloadManager.shared.isSongDownloaded(song.id) ? "Saved Offline on Device" : "Streaming • \(AudioSettingsManager.shared.audioQuality) Quality"
-        aboutSongBodyLabel.text = """
-        Title: \(song.title)
-        Artist: \(song.artist)
-        Album: \(albumText)
-        Playback: \(sourceText)
-        Your Plays: \(playCount)
-        """
-
-        // 3. SongDNA (Deterministic sonic signature bars derived from track profile)
-        for v in songDNAStack.arrangedSubviews { v.removeFromSuperview() }
-        let seed = abs(song.id.hashValue)
-        let energy = Float(45 + (seed % 50)) / 100.0
-        let rhythm = Float(40 + ((seed / 7) % 55)) / 100.0
-        let mood = Float(35 + ((seed / 13) % 60)) / 100.0
-        let acoustic = Float(20 + ((seed / 29) % 65)) / 100.0
-        let bpm = 78 + (seed % 74)
-
-        let metrics: [(String, Float, String)] = [
-            ("Energy", energy, "\(Int(energy * 100))%"),
-            ("Groove & Rhythm", rhythm, "\(Int(rhythm * 100))%"),
-            ("Atmosphere", mood, "\(Int(mood * 100))%"),
-            ("Acoustic Warmth", acoustic, "\(Int(acoustic * 100))%"),
-            ("Estimated Tempo", min(1.0, Float(bpm) / 160.0), "\(bpm) BPM")
-        ]
-        for (label, val, detail) in metrics {
-            songDNAStack.addArrangedSubview(makeDNABarRow(title: label, progress: val, valueText: detail))
+        // 2. About the Song (Wikipedia song story + iTunes release/genre/album metadata)
+        isAboutSongExpanded = false
+        aboutSongBodyLabel.numberOfLines = 4
+        aboutSongShowMoreButton.setTitle("Show more", for: .normal)
+        aboutSongShowMoreButton.isHidden = true
+        aboutSongMetaLabel.text = (song.album?.isEmpty == false) ? song.album! : song.artist
+        aboutSongBodyLabel.text = "Loading song story & details..."
+        fetchAboutSong(for: song) { [weak self] metaLine, storyText in
+            guard let self = self, self.song?.id == song.id else { return }
+            self.aboutSongMetaLabel.text = metaLine
+            self.aboutSongBodyLabel.text = storyText
+            self.aboutSongShowMoreButton.isHidden = storyText.count < 170
+            UIView.animate(withDuration: 0.2) { self.view.layoutIfNeeded() }
         }
 
-        // 4. About the Artist
+        // 3. SongDNA (Real Spotify-style Credits & Contributors via MusicBrainz + iTunes)
+        isSongDNAExpanded = false
+        songDNAShowAllButton.isHidden = true
+        var baseCredits: [(name: String, roles: String, icon: String)] = [
+            (song.artist, "Main Artist", "mic.fill")
+        ]
+        for feat in extractFeaturedArtists(from: song.title) {
+            if feat.caseInsensitiveCompare(song.artist) != .orderedSame {
+                baseCredits.append((feat, "Featured Artist", "mic.fill"))
+            }
+        }
+        allSongCredits = baseCredits
+        renderSongDNACredits()
+
+        fetchSongCredits(for: song) { [weak self] credits in
+            guard let self = self, self.song?.id == song.id else { return }
+            if !credits.isEmpty {
+                self.allSongCredits = credits
+                self.renderSongDNACredits()
+                UIView.animate(withDuration: 0.2) { self.view.layoutIfNeeded() }
+            }
+        }
+
+        // 4. About the Artist (Full Wikipedia intro + Show more / Show less)
+        isArtistBioExpanded = false
+        artistCardBioLabel.numberOfLines = 4
+        artistBioShowMoreButton.setTitle("Show more", for: .normal)
+        artistBioShowMoreButton.isHidden = true
         artistCardNameLabel.text = song.artist
         updateArtistFollowCardButton()
         artistCardBioLabel.text = "Loading artist profile..."
         fetchArtistSummary(artist: song.artist) { [weak self] summary in
             guard let self = self, self.song?.id == song.id else { return }
             let artistPlays = LibraryStore.shared.listeningHistory.filter { $0.artist.caseInsensitiveCompare(song.artist) == .orderedSame }.count
+            let finalBio: String
             if let summary = summary, !summary.isEmpty {
-                self.artistCardBioLabel.text = summary
+                finalBio = summary
             } else {
-                self.artistCardBioLabel.text = "You've played \(song.artist) \(artistPlays) time(s) on Freqa. Tap View Artist Page to explore top tracks."
+                finalBio = "You've played \(song.artist) \(artistPlays) time(s) on Freqa. Tap View Artist Page to explore top tracks."
+            }
+            self.artistCardBioLabel.text = finalBio
+            self.artistBioShowMoreButton.isHidden = finalBio.count < 170
+            UIView.animate(withDuration: 0.2) { self.view.layoutIfNeeded() }
+        }
+    }
+
+    // MARK: - About the Song Fetcher (iTunes Metadata + Wikipedia Song Article)
+    private func fetchAboutSong(for song: Song, completion: @escaping (String, String) -> Void) {
+        let cleanTitle = cleanTrackTitleForLookup(song.title)
+        let artist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let group = DispatchGroup()
+        var itunesAlbum: String? = song.album
+        var itunesGenre: String?
+        var itunesYear: String?
+        var itunesReleaseFormatted: String?
+        var itunesTrackInfo: String?
+        var wikiExtract: String?
+
+        // 1. iTunes Search for verified release date, album, genre, track number
+        group.enter()
+        let q = "\(artist) \(cleanTitle)"
+        if let encoded = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let url = URL(string: "https://itunes.apple.com/search?term=\(encoded)&entity=song&limit=3") {
+            URLSession.shared.dataTask(with: url) { data, _, _ in
+                defer { group.leave() }
+                guard let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let results = json["results"] as? [[String: Any]] else { return }
+                let match = results.first(where: {
+                    let a = ($0["artistName"] as? String ?? "").lowercased()
+                    return a.contains(artist.lowercased()) || artist.lowercased().contains(a)
+                }) ?? results.first
+                guard let item = match else { return }
+                if let col = item["collectionName"] as? String, !col.isEmpty { itunesAlbum = col }
+                if let g = item["primaryGenreName"] as? String, !g.isEmpty { itunesGenre = g }
+                if let rel = item["releaseDate"] as? String, rel.count >= 10 {
+                    itunesYear = String(rel.prefix(4))
+                    let iso = String(rel.prefix(10))
+                    let inFmt = DateFormatter()
+                    inFmt.dateFormat = "yyyy-MM-dd"
+                    if let d = inFmt.date(from: iso) {
+                        let outFmt = DateFormatter()
+                        outFmt.dateStyle = .medium
+                        itunesReleaseFormatted = outFmt.string(from: d)
+                    }
+                }
+                if let tn = item["trackNumber"] as? Int, let tc = item["trackCount"] as? Int, tc > 1 {
+                    itunesTrackInfo = "Track \(tn) of \(tc)"
+                }
+            }.resume()
+        } else {
+            group.leave()
+        }
+
+        // 2. Wikipedia search for dedicated song article
+        group.enter()
+        let wikiQuery = "\"\(cleanTitle)\" \(artist) song"
+        if let encoded = wikiQuery.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let searchUrl = URL(string: "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=\(encoded)&srlimit=3&format=json") {
+            var req = URLRequest(url: searchUrl)
+            req.setValue("Freqa-iOS/2.6", forHTTPHeaderField: "User-Agent")
+            URLSession.shared.dataTask(with: req) { data, _, _ in
+                guard let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let queryObj = json["query"] as? [String: Any],
+                      let results = queryObj["search"] as? [[String: Any]] else {
+                    group.leave()
+                    return
+                }
+                let lowerTitle = cleanTitle.lowercased()
+                let best = results.first(where: {
+                    let t = ($0["title"] as? String ?? "").lowercased()
+                    let sn = ($0["snippet"] as? String ?? "").lowercased()
+                    return t.contains(lowerTitle) && (t.contains("song") || sn.contains("song") || sn.contains("single") || sn.contains(artist.lowercased()))
+                })
+                guard let pageTitle = best?["title"] as? String,
+                      let encTitle = pageTitle.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                      let extUrl = URL(string: "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&redirects=1&titles=\(encTitle)&format=json") else {
+                    group.leave()
+                    return
+                }
+                var extReq = URLRequest(url: extUrl)
+                extReq.setValue("Freqa-iOS/2.6", forHTTPHeaderField: "User-Agent")
+                URLSession.shared.dataTask(with: extReq) { extData, _, _ in
+                    defer { group.leave() }
+                    guard let extData = extData,
+                          let extJson = try? JSONSerialization.jsonObject(with: extData) as? [String: Any],
+                          let qDict = extJson["query"] as? [String: Any],
+                          let pages = qDict["pages"] as? [String: Any],
+                          let firstPage = pages.values.first as? [String: Any],
+                          let extract = firstPage["extract"] as? String, !extract.isEmpty else { return }
+                    wikiExtract = extract.trimmingCharacters(in: .whitespacesAndNewlines)
+                }.resume()
+            }.resume()
+        } else {
+            group.leave()
+        }
+
+        group.notify(queue: .main) {
+            var metaParts: [String] = []
+            if let y = itunesYear { metaParts.append(y) }
+            if let g = itunesGenre { metaParts.append(g) }
+            if let a = itunesAlbum, !a.isEmpty { metaParts.append(a) }
+            let metaLine = metaParts.isEmpty ? artist : metaParts.joined(separator: " • ")
+
+            if let wiki = wikiExtract, !wiki.isEmpty {
+                completion(metaLine, wiki)
+            } else {
+                var sentences: [String] = []
+                if let album = itunesAlbum, !album.isEmpty, let rel = itunesReleaseFormatted {
+                    sentences.append("\"\(cleanTitle)\" is a \(itunesGenre ?? "music") track by \(artist), featured on \"\(album)\" and released on \(rel).")
+                } else if let rel = itunesReleaseFormatted {
+                    sentences.append("\"\(cleanTitle)\" is a \(itunesGenre ?? "music") release by \(artist) from \(rel).")
+                } else {
+                    sentences.append("\"\(cleanTitle)\" is performed by \(artist).")
+                }
+                if let trackInfo = itunesTrackInfo {
+                    sentences.append("\(trackInfo) on the release.")
+                }
+                let playCount = LibraryStore.shared.listeningHistory.filter { $0.songId == song.id }.count
+                if playCount > 0 {
+                    sentences.append("You've listened to this track \(playCount) time\(playCount == 1 ? "" : "s") on Freqa.")
+                }
+                completion(metaLine, sentences.joined(separator: " "))
             }
         }
     }
 
-    private func makeDNABarRow(title: String, progress: Float, valueText: String) -> UIView {
-        let top = UIStackView()
-        top.axis = .horizontal
-        let tLbl = UILabel()
-        tLbl.text = title
-        tLbl.font = .systemFont(ofSize: 12, weight: .semibold)
-        tLbl.textColor = UIColor.white.withAlphaComponent(0.85)
-        let vLbl = UILabel()
-        vLbl.text = valueText
-        vLbl.font = .monospacedDigitSystemFont(ofSize: 12, weight: .bold)
-        vLbl.textColor = .spotifyGreen
-        top.addArrangedSubview(tLbl)
-        top.addArrangedSubview(UIView())
-        top.addArrangedSubview(vLbl)
+    // MARK: - SongDNA Credits & Contributors Fetcher (MusicBrainz API v2)
+    private func fetchSongCredits(for song: Song, completion: @escaping ([(name: String, roles: String, icon: String)]) -> Void) {
+        let cleanTitle = cleanTrackTitleForLookup(song.title)
+        let artist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !song.isLocalImport, !cleanTitle.isEmpty, artist != "Unknown Artist", artist != "Local File" else {
+            completion([])
+            return
+        }
 
-        let bar = UIProgressView(progressViewStyle: .bar)
-        bar.progress = progress
-        bar.tintColor = .spotifyGreen
-        bar.trackTintColor = UIColor.white.withAlphaComponent(0.14)
-        bar.layer.cornerRadius = 3
-        bar.clipsToBounds = true
-        bar.heightAnchor.constraint(equalToConstant: 6).isActive = true
+        let mbQuery = "recording:\"\(cleanTitle)\" AND artist:\"\(artist)\""
+        guard let encoded = mbQuery.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let searchUrl = URL(string: "https://musicbrainz.org/ws/2/recording/?query=\(encoded)&fmt=json&limit=3") else {
+            completion([])
+            return
+        }
 
-        let stack = UIStackView(arrangedSubviews: [top, bar])
-        stack.axis = .vertical
-        stack.spacing = 4
-        return stack
+        var req = URLRequest(url: searchUrl)
+        req.timeoutInterval = 8.0
+        req.setValue("Freqa/2.6 (https://github.com/KayraYusuf3619/Freqa)", forHTTPHeaderField: "User-Agent")
+
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            guard let self = self,
+                  let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let recordings = json["recordings"] as? [[String: Any]],
+                  let top = recordings.first,
+                  let mbid = top["id"] as? String,
+                  let detailUrl = URL(string: "https://musicbrainz.org/ws/2/recording/\(mbid)?inc=artist-credits+artist-rels+work-rels+work-level-rels+releases+labels&fmt=json") else {
+                DispatchQueue.main.async { completion([]) }
+                return
+            }
+
+            var detailReq = URLRequest(url: detailUrl)
+            detailReq.timeoutInterval = 8.0
+            detailReq.setValue("Freqa/2.6 (https://github.com/KayraYusuf3619/Freqa)", forHTTPHeaderField: "User-Agent")
+
+            URLSession.shared.dataTask(with: detailReq) { dData, _, _ in
+                guard let dData = dData,
+                      let dJson = try? JSONSerialization.jsonObject(with: dData) as? [String: Any] else {
+                    DispatchQueue.main.async { completion([]) }
+                    return
+                }
+
+                var orderedNames: [String] = []
+                var roleMap: [String: [String]] = [:]
+                var iconMap: [String: String] = [:]
+
+                func addCredit(name: String, role: String, icon: String) {
+                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    if roleMap[trimmed] == nil {
+                        orderedNames.append(trimmed)
+                        roleMap[trimmed] = []
+                        iconMap[trimmed] = icon
+                    }
+                    if !(roleMap[trimmed]?.contains(where: { $0.caseInsensitiveCompare(role) == .orderedSame }) ?? false) {
+                        roleMap[trimmed]?.append(role)
+                    }
+                }
+
+                func mapRole(_ rawType: String, attributes: [String]) -> (String, String) {
+                    let lower = rawType.lowercased()
+                    switch lower {
+                    case "composer": return ("Composer", "music.quarternote.3")
+                    case "lyricist": return ("Lyricist", "pencil.and.outline")
+                    case "writer": return ("Writer", "pencil.and.outline")
+                    case "producer": return ("Producer", "slider.horizontal.3")
+                    case "mix": return ("Mixing Engineer", "dial.medium.fill")
+                    case "mastering": return ("Mastering", "waveform")
+                    case "engineer", "recording": return ("Engineer", "dial.medium.fill")
+                    case "arranger": return ("Arranger", "music.note.list")
+                    case "vocal":
+                        let attr = attributes.first?.capitalized
+                        return (attr != nil ? "\(attr!) Vocals" : "Vocals", "mic.fill")
+                    case "instrument":
+                        let attr = attributes.first?.capitalized
+                        return (attr ?? "Instrumentalist", "guitars.fill")
+                    case "performer": return ("Performer", "mic.fill")
+                    default: return (rawType.capitalized, "person.fill")
+                    }
+                }
+
+                // 1. Main & featured artists
+                addCredit(name: song.artist, role: "Main Artist", icon: "mic.fill")
+                if let artistCredits = dJson["artist-credit"] as? [[String: Any]] {
+                    for ac in artistCredits {
+                        if let name = ac["name"] as? String, name.caseInsensitiveCompare(song.artist) != .orderedSame {
+                            addCredit(name: name, role: "Performer", icon: "mic.fill")
+                        }
+                    }
+                }
+                for feat in self.extractFeaturedArtists(from: song.title) {
+                    addCredit(name: feat, role: "Featured Artist", icon: "mic.fill")
+                }
+
+                // 2. Recording-level & Work-level relations (Writers, Composers, Producers, Mixers, Instrumentalists)
+                if let relations = dJson["relations"] as? [[String: Any]] {
+                    for rel in relations {
+                        if let artistObj = rel["artist"] as? [String: Any],
+                           let name = artistObj["name"] as? String,
+                           let type = rel["type"] as? String {
+                            let attrs = rel["attributes"] as? [String] ?? []
+                            let mapped = mapRole(type, attributes: attrs)
+                            addCredit(name: name, role: mapped.0, icon: mapped.1)
+                        }
+                        if let workObj = rel["work"] as? [String: Any],
+                           let workRels = workObj["relations"] as? [[String: Any]] {
+                            for wRel in workRels {
+                                if let artistObj = wRel["artist"] as? [String: Any],
+                                   let name = artistObj["name"] as? String,
+                                   let type = wRel["type"] as? String {
+                                    let attrs = wRel["attributes"] as? [String] ?? []
+                                    let mapped = mapRole(type, attributes: attrs)
+                                    addCredit(name: name, role: mapped.0, icon: mapped.1)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Record Label from release info
+                if let releases = dJson["releases"] as? [[String: Any]] {
+                    for r in releases {
+                        if let labels = r["label-info"] as? [[String: Any]],
+                           let labelObj = labels.first?["label"] as? [String: Any],
+                           let labelName = labelObj["name"] as? String,
+                           !labelName.isEmpty, labelName.lowercased() != "[no label]" {
+                            addCredit(name: labelName, role: "Label / Source", icon: "building.2.fill")
+                            break
+                        }
+                    }
+                }
+
+                let finalCredits = orderedNames.map { name -> (name: String, roles: String, icon: String) in
+                    let rolesText = (roleMap[name] ?? []).joined(separator: ", ")
+                    return (name: name, roles: rolesText, icon: iconMap[name] ?? "person.fill")
+                }
+
+                DispatchQueue.main.async {
+                    completion(finalCredits)
+                }
+            }.resume()
+        }.resume()
+    }
+
+    private func renderSongDNACredits() {
+        for v in songDNAStack.arrangedSubviews { v.removeFromSuperview() }
+        let limit = isSongDNAExpanded ? allSongCredits.count : min(5, allSongCredits.count)
+        for idx in 0..<limit {
+            let item = allSongCredits[idx]
+            songDNAStack.addArrangedSubview(makeContributorRow(name: item.name, roles: item.roles, icon: item.icon))
+        }
+        if allSongCredits.count > 5 {
+            songDNAShowAllButton.isHidden = false
+            songDNAShowAllButton.setTitle(isSongDNAExpanded ? "Show fewer credits" : "Show all credits (\(allSongCredits.count))", for: .normal)
+        } else {
+            songDNAShowAllButton.isHidden = true
+        }
+    }
+
+    private func makeContributorRow(name: String, roles: String, icon: String) -> UIView {
+        let iconView = UIImageView(image: UIImage(systemName: icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)))
+        iconView.tintColor = .spotifyGreen
+        iconView.contentMode = .center
+        iconView.backgroundColor = UIColor.spotifyGreen.withAlphaComponent(0.16)
+        iconView.layer.cornerRadius = 18
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        iconView.heightAnchor.constraint(equalToConstant: 36).isActive = true
+
+        let nameLbl = UILabel()
+        nameLbl.text = name
+        nameLbl.font = .systemFont(ofSize: 14.5, weight: .bold)
+        nameLbl.textColor = .white
+        nameLbl.numberOfLines = 1
+
+        let roleLbl = UILabel()
+        roleLbl.text = roles
+        roleLbl.font = .systemFont(ofSize: 12.5, weight: .medium)
+        roleLbl.textColor = UIColor.white.withAlphaComponent(0.65)
+        roleLbl.numberOfLines = 2
+
+        let textStack = UIStackView(arrangedSubviews: [nameLbl, roleLbl])
+        textStack.axis = .vertical
+        textStack.spacing = 2
+
+        let chevron = UIImageView(image: UIImage(systemName: "chevron.right", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)))
+        chevron.tintColor = UIColor.white.withAlphaComponent(0.35)
+        chevron.setContentHuggingPriority(.required, for: .horizontal)
+
+        let row = UIStackView(arrangedSubviews: [iconView, textStack, chevron])
+        row.axis = .horizontal
+        row.alignment = .center
+        row.spacing = 12
+        row.isUserInteractionEnabled = true
+        row.accessibilityLabel = name
+
+        let tap = UITapGestureRecognizer(target: self, action: #selector(contributorRowTapped(_:)))
+        row.addGestureRecognizer(tap)
+        return row
+    }
+
+    @objc private func contributorRowTapped(_ gesture: UITapGestureRecognizer) {
+        guard let name = gesture.view?.accessibilityLabel, !name.isEmpty else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let artistVC = ArtistViewController(artistName: name)
+        let nav = UINavigationController(rootViewController: artistVC)
+        present(nav, animated: true)
+    }
+
+    @objc private func toggleAboutSongShowMore() {
+        isAboutSongExpanded.toggle()
+        aboutSongBodyLabel.numberOfLines = isAboutSongExpanded ? 0 : 4
+        aboutSongShowMoreButton.setTitle(isAboutSongExpanded ? "Show less" : "Show more", for: .normal)
+        UIView.animate(withDuration: 0.25) {
+            self.view.layoutIfNeeded()
+        }
+    }
+
+    @objc private func toggleSongDNAShowAll() {
+        isSongDNAExpanded.toggle()
+        renderSongDNACredits()
+        UIView.animate(withDuration: 0.25) {
+            self.view.layoutIfNeeded()
+        }
+    }
+
+    @objc private func toggleArtistBioShowMore() {
+        isArtistBioExpanded.toggle()
+        artistCardBioLabel.numberOfLines = isArtistBioExpanded ? 0 : 4
+        artistBioShowMoreButton.setTitle(isArtistBioExpanded ? "Show less" : "Show more", for: .normal)
+        UIView.animate(withDuration: 0.25) {
+            self.view.layoutIfNeeded()
+        }
     }
 
     private func fetchArtistSummary(artist: String, completion: @escaping (String?) -> Void) {
         let cleaned = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, cleaned != "Unknown Artist", cleaned != "Local File",
-              let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-              let url = URL(string: "https://en.wikipedia.org/api/rest_v1/page/summary/\(encoded)") else {
+              let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&redirects=1&titles=\(encoded)&format=json") else {
             DispatchQueue.main.async { completion(nil) }
             return
         }
         var req = URLRequest(url: url)
-        req.setValue("Freqa-iOS/2.5", forHTTPHeaderField: "User-Agent")
+        req.setValue("Freqa-iOS/2.6", forHTTPHeaderField: "User-Agent")
         URLSession.shared.dataTask(with: req) { data, _, _ in
-            guard let data = data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let extract = json["extract"] as? String, !extract.isEmpty else {
-                DispatchQueue.main.async { completion(nil) }
+            if let data = data,
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let queryObj = json["query"] as? [String: Any],
+               let pages = queryObj["pages"] as? [String: Any],
+               let firstPage = pages.values.first as? [String: Any],
+               let extract = firstPage["extract"] as? String,
+               !extract.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                DispatchQueue.main.async { completion(extract.trimmingCharacters(in: .whitespacesAndNewlines)) }
                 return
             }
-            DispatchQueue.main.async { completion(extract) }
+            // Fallback to REST summary
+            if let pathEnc = cleaned.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+               let fallbackUrl = URL(string: "https://en.wikipedia.org/api/rest_v1/page/summary/\(pathEnc)") {
+                var fReq = URLRequest(url: fallbackUrl)
+                fReq.setValue("Freqa-iOS/2.6", forHTTPHeaderField: "User-Agent")
+                URLSession.shared.dataTask(with: fReq) { fData, _, _ in
+                    if let fData = fData,
+                       let fJson = try? JSONSerialization.jsonObject(with: fData) as? [String: Any],
+                       let extract = fJson["extract"] as? String, !extract.isEmpty {
+                        DispatchQueue.main.async { completion(extract) }
+                    } else {
+                        DispatchQueue.main.async { completion(nil) }
+                    }
+                }.resume()
+            } else {
+                DispatchQueue.main.async { completion(nil) }
+            }
         }.resume()
     }
 
@@ -709,12 +1128,6 @@ class PlayerViewController: UIViewController {
         LibraryStore.shared.toggleFollowArtist(artist)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         updateArtistFollowCardButton()
-    }
-
-    @objc private func startSongRadioTapped() {
-        guard let song = song else { return }
-        SongContextMenu.showToast("Starting \(song.title) Radio...", in: self)
-        HiddenPlayerManager.shared.startSongRadio(from: song)
     }
 
     // MARK: - Helpers & Styling
