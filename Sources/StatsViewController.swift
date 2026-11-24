@@ -99,7 +99,6 @@ class StatsViewController: UIViewController, UITableViewDelegate, UITableViewDat
     @objc private func shareWrappedCard() {
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: 720, height: 960))
         let image = renderer.image { ctx in
-            let rect = CGRect(x: 0, y: 0, width: 720, height: 960)
             let gradient = CGGradient(
                 colorsSpace: CGColorSpaceCreateDeviceRGB(),
                 colors: [UIColor(hex: "0D2B1D").cgColor, UIColor(hex: "121212").cgColor] as CFArray,

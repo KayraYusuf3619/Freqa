@@ -760,7 +760,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
            !isTransitioningTrack,
            !AudioSettingsManager.shared.sleepAtEndOfTrack {
             isTransitioningTrack = true
-            skipNext(withCrossfade: min(crossfade, max(1.0, dur - cTime)))
+            advanceTrack(withCrossfade: min(crossfade, max(1.0, dur - cTime)))
         }
     }
 
@@ -840,15 +840,15 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 resume()
             }
         } else {
-            skipNext(withCrossfade: 0)
+            advanceTrack(withCrossfade: 0)
         }
     }
 
     @objc func skipNext() {
-        skipNext(withCrossfade: 0)
+        advanceTrack(withCrossfade: 0)
     }
 
-    func skipNext(withCrossfade crossfade: Double) {
+    func advanceTrack(withCrossfade crossfade: Double) {
         if !upNextQueue.isEmpty {
             let nextPriority = upNextQueue.removeFirst()
             play(song: nextPriority, crossfadeDuration: crossfade)
