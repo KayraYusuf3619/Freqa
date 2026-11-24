@@ -246,16 +246,20 @@ class PlayerViewController: UIViewController {
         actionsStack.translatesAutoresizingMaskIntoConstraints = false
         actionsStack.heightAnchor.constraint(equalToConstant: isCompactScreen ? 38 : 42).isActive = true
 
+        // Wrapper container so album art is ALWAYS a mathematically exact 1:1 square & centered
+        let artContainer = UIView()
+        artContainer.translatesAutoresizingMaskIntoConstraints = false
+        artContainer.addSubview(shadowView)
+
         // Master Stack
-        let mainStack = UIStackView(arrangedSubviews: [shadowView, metaRow, progressStack, transportStack, utilityStack, actionsStack])
+        let mainStack = UIStackView(arrangedSubviews: [artContainer, metaRow, progressStack, transportStack, utilityStack, actionsStack])
         mainStack.translatesAutoresizingMaskIntoConstraints = false
         mainStack.axis = .vertical
         mainStack.distribution = .equalSpacing
         view.addSubview(mainStack)
 
         let safeArea = view.safeAreaLayoutGuide
-        let artSquare = shadowView.heightAnchor.constraint(equalTo: shadowView.widthAnchor)
-        artSquare.priority = .defaultHigh
+        let maxArtSide = min(UIScreen.main.bounds.width - 48, screenHeight * (isCompactScreen ? 0.35 : 0.39))
 
         NSLayoutConstraint.activate([
             topBar.topAnchor.constraint(equalTo: safeArea.topAnchor, constant: 8),
@@ -268,8 +272,11 @@ class PlayerViewController: UIViewController {
             mainStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
             mainStack.bottomAnchor.constraint(equalTo: safeArea.bottomAnchor, constant: isCompactScreen ? -12 : -20),
 
-            shadowView.heightAnchor.constraint(lessThanOrEqualTo: view.heightAnchor, multiplier: isCompactScreen ? 0.34 : 0.38),
-            artSquare,
+            shadowView.topAnchor.constraint(equalTo: artContainer.topAnchor),
+            shadowView.bottomAnchor.constraint(equalTo: artContainer.bottomAnchor),
+            shadowView.centerXAnchor.constraint(equalTo: artContainer.centerXAnchor),
+            shadowView.widthAnchor.constraint(equalToConstant: maxArtSide),
+            shadowView.heightAnchor.constraint(equalTo: shadowView.widthAnchor),
 
             coverImageView.topAnchor.constraint(equalTo: shadowView.topAnchor),
             coverImageView.bottomAnchor.constraint(equalTo: shadowView.bottomAnchor),

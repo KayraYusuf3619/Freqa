@@ -52,6 +52,37 @@ final class ImageLoader {
         loadURL(primary ?? fallback, fallbackURL: primary != nil ? fallback : nil, into: imageView, placeholder: placeholder)
     }
 
+    /// Center-crops non-square images (e.g. YouTube 4:3 hqdefault with black bars) into a clean 1:1 square.
+    private func squareCroppedImage(_ image: UIImage, from url: URL) -> UIImage {
+        guard let cgImage = image.cgImage else { return image }
+        let w = CGFloat(cgImage.width)
+        let h = CGFloat(cgImage.height)
+        guard w > 1, h > 1 else { return image }
+
+        // If already square (within 2%), keep as-is
+        if abs(w - h) / max(w, h) <= 0.02 {
+            return image
+        }
+
+        // For YouTube 4:3 hqdefault (480x360), trim the top/bottom black letterbox bars (~12.5% each) first
+        var cropW = w
+        var cropH = h
+        if url.absoluteString.contains("ytimg.com") && w > h {
+            cropH = h * 0.75
+            cropW = cropH
+        } else {
+            let side = min(w, h)
+            cropW = side
+            cropH = side
+        }
+
+        let originX = max(0, (w - cropW) / 2.0)
+        let originY = max(0, (h - cropH) / 2.0)
+        let cropRect = CGRect(x: originX, y: originY, width: cropW, height: cropH).integral
+        guard let cropped = cgImage.cropping(to: cropRect) else { return image }
+        return UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
+    }
+
     private func loadURL(_ url: URL?, fallbackURL: URL?, into imageView: UIImageView, placeholder: UIImage?) {
         let key = ObjectIdentifier(imageView)
         cancelLoad(for: imageView)
@@ -85,7 +116,8 @@ final class ImageLoader {
             self.lock.unlock()
 
             let httpOK = (response as? HTTPURLResponse)?.statusCode ?? 200 < 400
-            if error == nil, httpOK, let data = data, let image = UIImage(data: data), image.size.width > 1 {
+            if error == nil, httpOK, let data = data, let rawImage = UIImage(data: data), rawImage.size.width > 1 {
+                let image = self.squareCroppedImage(rawImage, from: url)
                 self.cache.setObject(image, forKey: cacheKey, cost: data.count)
                 DispatchQueue.main.async {
                     imageView?.image = image
@@ -132,7 +164,8 @@ final class ImageLoader {
 
         session.dataTask(with: request) { [weak self] data, response, error in
             let httpOK = (response as? HTTPURLResponse)?.statusCode ?? 200 < 400
-            if error == nil, httpOK, let data = data, let image = UIImage(data: data), image.size.width > 1 {
+            if error == nil, httpOK, let data = data, let rawImage = UIImage(data: data), rawImage.size.width > 1 {
+                let image = self?.squareCroppedImage(rawImage, from: url) ?? rawImage
                 self?.cache.setObject(image, forKey: cacheKey, cost: data.count)
                 DispatchQueue.main.async { completion(image) }
             } else if let fb = fallbackURL, fb != url {
