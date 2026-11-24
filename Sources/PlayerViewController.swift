@@ -2,7 +2,7 @@ import UIKit
 import AVKit
 import CoreMotion
 
-class PlayerViewController: UIViewController {
+class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
     var song: Song?
 
     // Dynamic Background
@@ -18,12 +18,19 @@ class PlayerViewController: UIViewController {
     private let contextHeaderLabel = UILabel()
     private let moreButton = UIButton(type: .system)
 
-    // Exact 1:1 Album Artwork + 3D Gyroscope Tilt & Sheen
+    // Exact 1:1 Album Artwork + Interactive Finger-Tracking Swipe + 3D Gyroscope Tilt
+    private let artStageView = UIView()
+    private let prevCoverImageView = UIImageView()
+    private let nextCoverImageView = UIImageView()
     private let shadowView = UIView()
     private let coverImageView = UIImageView()
     private let sheenLayer = CAGradientLayer()
     private let motionManager = CMMotionManager()
     private var isGyroTiltActive = false
+    private var artPanGesture: UIPanGestureRecognizer!
+    private var artCardSize: CGFloat = 300
+    private var pendingSlideDirection: CGFloat = 0 // -1 = next (slide left), +1 = prev (slide right)
+    private var isCompletingInteractiveSwipe = false
 
     // Metadata
     private let titleLabel = UILabel()
@@ -165,24 +172,40 @@ class PlayerViewController: UIViewController {
         contentStack.spacing = isCompactScreen ? 16 : 20
         scrollView.addSubview(contentStack)
 
-        // 1:1 Album Art + Gyroscope 3D Tilt & Metallic Sheen on Tap
+        // 1:1 Album Art Stage + Interactive Finger-Tracking Swipe + 3D Gyroscope Tilt
+        let maxArtSide = min(UIScreen.main.bounds.width - 48, screenHeight * (isCompactScreen ? 0.36 : 0.40))
+        artCardSize = maxArtSide
+
+        artStageView.translatesAutoresizingMaskIntoConstraints = false
+        artStageView.clipsToBounds = false
+        artStageView.isUserInteractionEnabled = true
+
+        for previewView in [prevCoverImageView, nextCoverImageView] {
+            previewView.translatesAutoresizingMaskIntoConstraints = false
+            previewView.contentMode = .scaleAspectFill
+            previewView.layer.cornerRadius = 18
+            previewView.layer.cornerCurve = .continuous
+            previewView.clipsToBounds = true
+            previewView.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+            previewView.alpha = 0
+            previewView.isUserInteractionEnabled = false
+            artStageView.addSubview(previewView)
+        }
+
         shadowView.translatesAutoresizingMaskIntoConstraints = false
         shadowView.layer.shadowColor = UIColor.black.cgColor
-        shadowView.layer.shadowOpacity = 0.55
+        shadowView.layer.shadowOpacity = 0.56
         shadowView.layer.shadowOffset = CGSize(width: 0, height: 14)
         shadowView.layer.shadowRadius = 24
         shadowView.isUserInteractionEnabled = true
+        artStageView.addSubview(shadowView)
 
         let tapArt = UITapGestureRecognizer(target: self, action: #selector(toggleGyroTilt))
         shadowView.addGestureRecognizer(tapArt)
 
-        let swipeLeft = UISwipeGestureRecognizer(target: self, action: #selector(nextTapped))
-        swipeLeft.direction = .left
-        shadowView.addGestureRecognizer(swipeLeft)
-
-        let swipeRight = UISwipeGestureRecognizer(target: self, action: #selector(prevTapped))
-        swipeRight.direction = .right
-        shadowView.addGestureRecognizer(swipeRight)
+        artPanGesture = UIPanGestureRecognizer(target: self, action: #selector(handleArtworkPan(_:)))
+        artPanGesture.delegate = self
+        artStageView.addGestureRecognizer(artPanGesture)
 
         coverImageView.translatesAutoresizingMaskIntoConstraints = false
         coverImageView.contentMode = .scaleAspectFill
@@ -203,17 +226,23 @@ class PlayerViewController: UIViewController {
         sheenLayer.opacity = 0.0
         coverImageView.layer.addSublayer(sheenLayer)
 
-        let artContainer = UIView()
-        artContainer.translatesAutoresizingMaskIntoConstraints = false
-        artContainer.addSubview(shadowView)
-
-        let maxArtSide = min(UIScreen.main.bounds.width - 48, screenHeight * (isCompactScreen ? 0.36 : 0.40))
+        let artContainer = artStageView
         NSLayoutConstraint.activate([
-            shadowView.topAnchor.constraint(equalTo: artContainer.topAnchor, constant: 4),
-            shadowView.bottomAnchor.constraint(equalTo: artContainer.bottomAnchor, constant: -4),
-            shadowView.centerXAnchor.constraint(equalTo: artContainer.centerXAnchor),
+            shadowView.topAnchor.constraint(equalTo: artStageView.topAnchor, constant: 4),
+            shadowView.bottomAnchor.constraint(equalTo: artStageView.bottomAnchor, constant: -4),
+            shadowView.centerXAnchor.constraint(equalTo: artStageView.centerXAnchor),
             shadowView.widthAnchor.constraint(equalToConstant: maxArtSide),
             shadowView.heightAnchor.constraint(equalTo: shadowView.widthAnchor),
+
+            prevCoverImageView.centerYAnchor.constraint(equalTo: shadowView.centerYAnchor),
+            prevCoverImageView.centerXAnchor.constraint(equalTo: shadowView.centerXAnchor),
+            prevCoverImageView.widthAnchor.constraint(equalTo: shadowView.widthAnchor),
+            prevCoverImageView.heightAnchor.constraint(equalTo: shadowView.heightAnchor),
+
+            nextCoverImageView.centerYAnchor.constraint(equalTo: shadowView.centerYAnchor),
+            nextCoverImageView.centerXAnchor.constraint(equalTo: shadowView.centerXAnchor),
+            nextCoverImageView.widthAnchor.constraint(equalTo: shadowView.widthAnchor),
+            nextCoverImageView.heightAnchor.constraint(equalTo: shadowView.heightAnchor),
 
             coverImageView.topAnchor.constraint(equalTo: shadowView.topAnchor),
             coverImageView.bottomAnchor.constraint(equalTo: shadowView.bottomAnchor),
@@ -361,6 +390,164 @@ class PlayerViewController: UIViewController {
             contentStack.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: -44),
             contentStack.widthAnchor.constraint(equalTo: scrollView.widthAnchor, constant: -48)
         ])
+    }
+
+    // MARK: - Interactive Finger-Tracking Album Cover Swipe
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === artPanGesture {
+            let v = artPanGesture.velocity(in: artStageView)
+            return abs(v.x) > abs(v.y) * 1.15
+        }
+        return true
+    }
+
+    private func preloadNeighborArtworks() {
+        let mgr = HiddenPlayerManager.shared
+        // Next track candidate
+        var nextSong: Song?
+        if let firstUpNext = mgr.upNextQueue.first {
+            nextSong = firstUpNext
+        } else if mgr.currentIndex + 1 < mgr.queue.count {
+            nextSong = mgr.queue[mgr.currentIndex + 1]
+        } else if mgr.repeatMode == .all, let first = mgr.queue.first {
+            nextSong = first
+        }
+        if let nSong = nextSong {
+            ImageLoader.shared.fetchImage(song: nSong, size: 600) { [weak self] img in
+                self?.nextCoverImageView.image = img
+            }
+        } else {
+            nextCoverImageView.image = nil
+        }
+
+        // Previous track candidate
+        var prevSong: Song?
+        if mgr.currentIndex - 1 >= 0 && mgr.currentIndex - 1 < mgr.queue.count {
+            prevSong = mgr.queue[mgr.currentIndex - 1]
+        } else if mgr.repeatMode == .all, let last = mgr.queue.last {
+            prevSong = last
+        }
+        if let pSong = prevSong {
+            ImageLoader.shared.fetchImage(song: pSong, size: 600) { [weak self] img in
+                self?.prevCoverImageView.image = img
+            }
+        } else {
+            prevCoverImageView.image = nil
+        }
+    }
+
+    @objc private func handleArtworkPan(_ gesture: UIPanGestureRecognizer) {
+        let tx = gesture.translation(in: artStageView).x
+        let vx = gesture.velocity(in: artStageView).x
+        let slideSpan = UIScreen.main.bounds.width * 0.92
+        let progress = min(1.0, abs(tx) / slideSpan)
+
+        switch gesture.state {
+        case .began:
+            if isGyroTiltActive { stopGyroTilt() }
+            preloadNeighborArtworks()
+        case .changed:
+            // Current cover tracks finger 1:1 with subtle 3D perspective tilt & scale
+            let scale = 1.0 - (progress * 0.10)
+            let tiltAngle = max(-0.22, min(0.22, tx / 950.0))
+            var t = CATransform3DIdentity
+            t.m34 = -1.0 / 800.0
+            t = CATransform3DTranslate(t, tx, abs(tx) * 0.04, 0)
+            t = CATransform3DRotate(t, tiltAngle, 0, 1, 0)
+            t = CATransform3DScale(t, scale, scale, 1.0)
+            shadowView.layer.transform = t
+            shadowView.alpha = max(0.35, 1.0 - progress * 0.55)
+
+            // Incoming neighbor cover glides in from edge & scales up in real time
+            if tx < 0 {
+                prevCoverImageView.alpha = 0
+                let inScale = 0.84 + (progress * 0.16)
+                nextCoverImageView.alpha = max(0.0, min(1.0, progress * 1.35))
+                nextCoverImageView.transform = CGAffineTransform(translationX: slideSpan + tx, y: 0).scaledBy(x: inScale, y: inScale)
+            } else if tx > 0 {
+                nextCoverImageView.alpha = 0
+                let inScale = 0.84 + (progress * 0.16)
+                prevCoverImageView.alpha = max(0.0, min(1.0, progress * 1.35))
+                prevCoverImageView.transform = CGAffineTransform(translationX: -slideSpan + tx, y: 0).scaledBy(x: inScale, y: inScale)
+            }
+        case .ended, .cancelled:
+            if tx < -75 || vx < -520 {
+                // Commit swipe to Next Track
+                FreqaHaptics.medium()
+                isCompletingInteractiveSwipe = true
+                pendingSlideDirection = 0
+                UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.84, initialSpringVelocity: 0.8, options: [.curveEaseOut]) {
+                    self.shadowView.layer.transform = CATransform3DMakeTranslation(-slideSpan * 1.1, 0, 0)
+                    self.shadowView.alpha = 0
+                    self.nextCoverImageView.transform = .identity
+                    self.nextCoverImageView.alpha = 1.0
+                } completion: { _ in
+                    if let nextImg = self.nextCoverImageView.image {
+                        self.coverImageView.image = nextImg
+                    }
+                    self.resetArtworkStageTransforms()
+                    self.isCompletingInteractiveSwipe = false
+                    HiddenPlayerManager.shared.skipNext()
+                }
+            } else if tx > 75 || vx > 520 {
+                // Commit swipe to Previous Track
+                FreqaHaptics.medium()
+                isCompletingInteractiveSwipe = true
+                pendingSlideDirection = 0
+                UIView.animate(withDuration: 0.28, delay: 0, usingSpringWithDamping: 0.84, initialSpringVelocity: 0.8, options: [.curveEaseOut]) {
+                    self.shadowView.layer.transform = CATransform3DMakeTranslation(slideSpan * 1.1, 0, 0)
+                    self.shadowView.alpha = 0
+                    self.prevCoverImageView.transform = .identity
+                    self.prevCoverImageView.alpha = 1.0
+                } completion: { _ in
+                    if let prevImg = self.prevCoverImageView.image {
+                        self.coverImageView.image = prevImg
+                    }
+                    self.resetArtworkStageTransforms()
+                    self.isCompletingInteractiveSwipe = false
+                    HiddenPlayerManager.shared.skipPrevious()
+                }
+            } else {
+                // Elastic rubber-band snap back to center
+                FreqaSpring.snappy {
+                    self.applyPlaybackArtworkScale(animated: false)
+                    self.shadowView.alpha = 1.0
+                    self.nextCoverImageView.alpha = 0
+                    self.prevCoverImageView.alpha = 0
+                    self.nextCoverImageView.transform = CGAffineTransform(translationX: slideSpan, y: 0).scaledBy(x: 0.84, y: 0.84)
+                    self.prevCoverImageView.transform = CGAffineTransform(translationX: -slideSpan, y: 0).scaledBy(x: 0.84, y: 0.84)
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private func resetArtworkStageTransforms() {
+        let slideSpan = UIScreen.main.bounds.width * 0.92
+        shadowView.layer.transform = CATransform3DIdentity
+        shadowView.alpha = 1.0
+        applyPlaybackArtworkScale(animated: false)
+        nextCoverImageView.alpha = 0
+        prevCoverImageView.alpha = 0
+        nextCoverImageView.transform = CGAffineTransform(translationX: slideSpan, y: 0).scaledBy(x: 0.84, y: 0.84)
+        prevCoverImageView.transform = CGAffineTransform(translationX: -slideSpan, y: 0).scaledBy(x: 0.84, y: 0.84)
+    }
+
+    /// Apple Music-style subtle breath: 1.0x deep shadow when playing, 0.88x soft shadow when paused
+    private func applyPlaybackArtworkScale(animated: Bool) {
+        guard !isGyroTiltActive else { return }
+        let playing = HiddenPlayerManager.shared.isPlaying
+        let apply = {
+            self.shadowView.layer.transform = playing ? CATransform3DIdentity : CATransform3DMakeScale(0.88, 0.88, 1.0)
+            self.shadowView.layer.shadowOpacity = playing ? 0.56 : 0.24
+            self.shadowView.layer.shadowRadius = playing ? 24 : 12
+        }
+        if animated {
+            FreqaSpring.fluid(apply)
+        } else {
+            apply()
+        }
     }
 
     // MARK: - 3D Gyroscope Tilt Effect (Tap Album Cover)
@@ -1110,8 +1297,12 @@ class PlayerViewController: UIViewController {
                 .foregroundColor: isCurrent ? UIColor.white : UIColor.white.withAlphaComponent(0.55)
             ]))
         }
-        UIView.transition(with: inlineLyricsLabel, duration: 0.25, options: .transitionCrossDissolve) {
-            self.inlineLyricsLabel.attributedText = attr
+        inlineLyricsLabel.attributedText = attr
+        inlineLyricsLabel.transform = CGAffineTransform(translationX: 0, y: 10)
+        inlineLyricsLabel.alpha = 0.25
+        FreqaSpring.snappy {
+            self.inlineLyricsLabel.transform = .identity
+            self.inlineLyricsLabel.alpha = 1.0
         }
     }
 
@@ -1209,10 +1400,15 @@ class PlayerViewController: UIViewController {
         updateTogetherUI()
         populateInfoCards(for: song)
 
+        preloadNeighborArtworks()
         ImageLoader.shared.fetchImage(song: song, size: 800) { [weak self] image in
             guard let self = self, self.song?.id == song.id else { return }
-            self.coverImageView.image = image ?? UIImage(systemName: "music.note")
-            self.backgroundImageView.image = image
+            UIView.transition(with: self.coverImageView, duration: 0.30, options: .transitionCrossDissolve) {
+                self.coverImageView.image = image ?? UIImage(systemName: "music.note")
+            }
+            UIView.transition(with: self.backgroundImageView, duration: 0.55, options: .transitionCrossDissolve) {
+                self.backgroundImageView.image = image
+            }
         }
     }
 
@@ -1362,10 +1558,25 @@ class PlayerViewController: UIViewController {
         updateInlineLyricsPreview(at: currentTime)
     }
 
-    @objc private func sliderTouchBegan() { isDraggingSlider = true }
+    @objc private func sliderTouchBegan() {
+        isDraggingSlider = true
+        FreqaHaptics.select()
+        FreqaSpring.snappy {
+            self.currentTimeLabel.transform = CGAffineTransform(scaleX: 1.12, y: 1.12)
+            self.currentTimeLabel.textColor = .white
+            self.remainingTimeLabel.transform = CGAffineTransform(scaleX: 1.12, y: 1.12)
+            self.remainingTimeLabel.textColor = .white
+        }
+    }
     @objc private func sliderValueChanged() { currentTimeLabel.text = formatTime(Double(progressSlider.value)) }
     @objc private func sliderTouchEnded() {
         isDraggingSlider = false
+        FreqaSpring.snappy {
+            self.currentTimeLabel.transform = .identity
+            self.currentTimeLabel.textColor = UIColor.white.withAlphaComponent(0.55)
+            self.remainingTimeLabel.transform = .identity
+            self.remainingTimeLabel.textColor = UIColor.white.withAlphaComponent(0.55)
+        }
         HiddenPlayerManager.shared.seek(to: Double(progressSlider.value))
     }
 
@@ -1376,12 +1587,14 @@ class PlayerViewController: UIViewController {
     }
 
     @objc private func prevTapped() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        FreqaHaptics.light()
+        pendingSlideDirection = 1
         HiddenPlayerManager.shared.skipPrevious()
     }
 
     @objc private func nextTapped() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        FreqaHaptics.light()
+        pendingSlideDirection = -1
         HiddenPlayerManager.shared.skipNext()
     }
 
@@ -1433,7 +1646,10 @@ class PlayerViewController: UIViewController {
     @objc private func updatePlayButtonUI() {
         let config = UIImage.SymbolConfiguration(pointSize: 24, weight: .bold)
         let iconName = HiddenPlayerManager.shared.isPlaying ? "pause.fill" : "play.fill"
-        playPauseButton.setImage(UIImage(systemName: iconName, withConfiguration: config), for: .normal)
+        UIView.transition(with: playPauseButton, duration: 0.18, options: .transitionCrossDissolve) {
+            self.playPauseButton.setImage(UIImage(systemName: iconName, withConfiguration: config), for: .normal)
+        }
+        applyPlaybackArtworkScale(animated: true)
     }
 
     @objc private func updateShuffleUI() {
@@ -1466,11 +1682,37 @@ class PlayerViewController: UIViewController {
 
     @objc private func handleSongChange(_ notification: Notification) {
         if let newSong = notification.object as? Song {
+            let dir: CGFloat = pendingSlideDirection != 0 ? pendingSlideDirection : -1
+            let shouldSlideArt = !isCompletingInteractiveSwipe && (self.song != nil && self.song?.id != newSong.id)
+            pendingSlideDirection = 0
+
             self.song = newSong
             progressSlider.value = 0
             currentTimeLabel.text = "0:00"
             remainingTimeLabel.text = "-0:00"
             configureWithSong()
+
+            if shouldSlideArt {
+                let offsetX: CGFloat = -dir * 70
+                shadowView.layer.transform = CATransform3DConcat(
+                    CATransform3DMakeScale(0.90, 0.90, 1.0),
+                    CATransform3DMakeTranslation(offsetX, 0, 0)
+                )
+                shadowView.alpha = 0.2
+                titleLabel.transform = CGAffineTransform(translationX: -dir * 26, y: 0)
+                titleLabel.alpha = 0.1
+                artistButton.transform = CGAffineTransform(translationX: -dir * 20, y: 0)
+                artistButton.alpha = 0.1
+
+                FreqaSpring.fluid {
+                    self.applyPlaybackArtworkScale(animated: false)
+                    self.shadowView.alpha = 1.0
+                    self.titleLabel.transform = .identity
+                    self.titleLabel.alpha = 1.0
+                    self.artistButton.transform = .identity
+                    self.artistButton.alpha = 1.0
+                }
+            }
         }
     }
 }

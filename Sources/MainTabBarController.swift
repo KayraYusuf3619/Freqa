@@ -3,7 +3,9 @@ import UIKit
 class MainTabBarController: UITabBarController {
 
     let playerBar = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let trackContentContainer = UIView()
     let coverImageView = UIImageView()
+    private let miniEqView = AnimatedEqualizerView()
     let nowPlayingLabel = UILabel()
     let artistLabel = UILabel()
     let likeButton = UIButton(type: .system)
@@ -16,6 +18,8 @@ class MainTabBarController: UITabBarController {
     private let connectionLabel = UILabel()
 
     var currentPlayingSong: Song?
+    private var hasPresentedMiniPlayer = false
+    private var lastMiniSwipeDirection: CGFloat = 0
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -49,6 +53,20 @@ class MainTabBarController: UITabBarController {
 
         viewControllers = [homeNav, searchNav, libraryNav, settingsNav]
         tabBar.tintColor = .spotifyGreen
+    }
+
+    /// Subtle spring icon bounce + light haptic whenever switching tabs
+    override func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
+        FreqaHaptics.select()
+        guard let index = tabBar.items?.firstIndex(of: item) else { return }
+        let tabButtons = tabBar.subviews.filter { String(describing: type(of: $0)).contains("TabBarButton") }
+            .sorted { $0.frame.minX < $1.frame.minX }
+        guard index < tabButtons.count else { return }
+        let target = tabButtons[index]
+        target.transform = CGAffineTransform(scaleX: 0.86, y: 0.86)
+        FreqaSpring.bouncy {
+            target.transform = .identity
+        }
     }
 
     private func setupConnectionBanner() {
@@ -109,12 +127,15 @@ class MainTabBarController: UITabBarController {
     private func showBanner(_ visible: Bool) {
         if visible {
             connectionBanner.isHidden = false
-            UIView.animate(withDuration: 0.25) {
+            connectionBanner.transform = CGAffineTransform(translationX: 0, y: -14).scaledBy(x: 0.94, y: 0.94)
+            FreqaSpring.snappy {
                 self.connectionBanner.alpha = 1.0
+                self.connectionBanner.transform = .identity
             }
         } else {
-            UIView.animate(withDuration: 0.25, animations: {
+            FreqaSpring.snappy({
                 self.connectionBanner.alpha = 0.0
+                self.connectionBanner.transform = CGAffineTransform(translationX: 0, y: -10)
             }) { _ in
                 self.connectionBanner.isHidden = true
             }
@@ -124,8 +145,10 @@ class MainTabBarController: UITabBarController {
     private func setupGlobalPlayerBar() {
         playerBar.translatesAutoresizingMaskIntoConstraints = false
         playerBar.isHidden = true
-        playerBar.layer.cornerRadius = 12
+        playerBar.layer.cornerRadius = 15
         playerBar.layer.cornerCurve = .continuous
+        playerBar.layer.borderWidth = 0.5
+        playerBar.layer.borderColor = UIColor.label.withAlphaComponent(0.10).cgColor
         playerBar.clipsToBounds = true
         view.addSubview(playerBar)
 
@@ -133,35 +156,46 @@ class MainTabBarController: UITabBarController {
         playerBar.contentView.addGestureRecognizer(tapGesture)
         playerBar.contentView.isUserInteractionEnabled = true
 
-        let swipeLeft = UISwipeGestureRecognizer(target: self, action: #selector(handleMiniSwipeLeft))
-        swipeLeft.direction = .left
-        playerBar.contentView.addGestureRecognizer(swipeLeft)
+        // Interactive finger-tracking pan gesture on the mini-player to scrub to next/previous track
+        let panGesture = UIPanGestureRecognizer(target: self, action: #selector(handleMiniPan(_:)))
+        playerBar.contentView.addGestureRecognizer(panGesture)
 
-        let swipeRight = UISwipeGestureRecognizer(target: self, action: #selector(handleMiniSwipeRight))
-        swipeRight.direction = .right
-        playerBar.contentView.addGestureRecognizer(swipeRight)
+        trackContentContainer.translatesAutoresizingMaskIntoConstraints = false
+        trackContentContainer.isUserInteractionEnabled = false
+        playerBar.contentView.addSubview(trackContentContainer)
 
         coverImageView.translatesAutoresizingMaskIntoConstraints = false
         coverImageView.contentMode = .scaleAspectFill
-        coverImageView.layer.cornerRadius = 6
+        coverImageView.layer.cornerRadius = 8
+        coverImageView.layer.cornerCurve = .continuous
         coverImageView.clipsToBounds = true
         coverImageView.backgroundColor = .systemGray5
-        playerBar.contentView.addSubview(coverImageView)
+        trackContentContainer.addSubview(coverImageView)
 
         nowPlayingLabel.translatesAutoresizingMaskIntoConstraints = false
         nowPlayingLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         nowPlayingLabel.text = "Not Playing"
+
+        miniEqView.translatesAutoresizingMaskIntoConstraints = false
+        miniEqView.barColor = .spotifyGreen
+        miniEqView.widthAnchor.constraint(equalToConstant: 12).isActive = true
+        miniEqView.heightAnchor.constraint(equalToConstant: 11).isActive = true
 
         artistLabel.translatesAutoresizingMaskIntoConstraints = false
         artistLabel.font = .systemFont(ofSize: 12, weight: .regular)
         artistLabel.textColor = .secondaryLabel
         artistLabel.text = ""
 
-        let textStack = UIStackView(arrangedSubviews: [nowPlayingLabel, artistLabel])
+        let subRow = UIStackView(arrangedSubviews: [miniEqView, artistLabel])
+        subRow.axis = .horizontal
+        subRow.spacing = 5
+        subRow.alignment = .center
+
+        let textStack = UIStackView(arrangedSubviews: [nowPlayingLabel, subRow])
         textStack.translatesAutoresizingMaskIntoConstraints = false
         textStack.axis = .vertical
-        textStack.spacing = 1
-        playerBar.contentView.addSubview(textStack)
+        textStack.spacing = 2
+        trackContentContainer.addSubview(textStack)
 
         likeButton.translatesAutoresizingMaskIntoConstraints = false
         likeButton.setImage(UIImage(systemName: "heart"), for: .normal)
@@ -183,18 +217,23 @@ class MainTabBarController: UITabBarController {
 
         NSLayoutConstraint.activate([
             playerBar.bottomAnchor.constraint(equalTo: tabBar.topAnchor, constant: -8),
-            playerBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
-            playerBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            playerBar.heightAnchor.constraint(equalToConstant: 58),
+            playerBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
+            playerBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+            playerBar.heightAnchor.constraint(equalToConstant: 60),
 
-            coverImageView.leadingAnchor.constraint(equalTo: playerBar.contentView.leadingAnchor, constant: 8),
-            coverImageView.centerYAnchor.constraint(equalTo: playerBar.contentView.centerYAnchor),
-            coverImageView.widthAnchor.constraint(equalToConstant: 42),
-            coverImageView.heightAnchor.constraint(equalToConstant: 42),
+            trackContentContainer.leadingAnchor.constraint(equalTo: playerBar.contentView.leadingAnchor),
+            trackContentContainer.topAnchor.constraint(equalTo: playerBar.contentView.topAnchor),
+            trackContentContainer.bottomAnchor.constraint(equalTo: playerBar.contentView.bottomAnchor),
+            trackContentContainer.trailingAnchor.constraint(equalTo: likeButton.leadingAnchor, constant: -4),
+
+            coverImageView.leadingAnchor.constraint(equalTo: trackContentContainer.leadingAnchor, constant: 9),
+            coverImageView.centerYAnchor.constraint(equalTo: trackContentContainer.centerYAnchor),
+            coverImageView.widthAnchor.constraint(equalToConstant: 44),
+            coverImageView.heightAnchor.constraint(equalToConstant: 44),
 
             textStack.leadingAnchor.constraint(equalTo: coverImageView.trailingAnchor, constant: 10),
-            textStack.centerYAnchor.constraint(equalTo: playerBar.contentView.centerYAnchor),
-            textStack.trailingAnchor.constraint(equalTo: likeButton.leadingAnchor, constant: -6),
+            textStack.centerYAnchor.constraint(equalTo: trackContentContainer.centerYAnchor),
+            textStack.trailingAnchor.constraint(equalTo: trackContentContainer.trailingAnchor, constant: -4),
 
             likeButton.trailingAnchor.constraint(equalTo: playPauseButton.leadingAnchor, constant: -2),
             likeButton.centerYAnchor.constraint(equalTo: playerBar.contentView.centerYAnchor),
@@ -223,24 +262,49 @@ class MainTabBarController: UITabBarController {
 
     @objc private func handleSongChange(_ notification: Notification) {
         guard let song = notification.object as? Song else { return }
+        let isFirstShow = !hasPresentedMiniPlayer
+        hasPresentedMiniPlayer = true
         currentPlayingSong = song
-        playerBar.isHidden = false
+
+        if isFirstShow {
+            playerBar.isHidden = false
+            playerBar.alpha = 0
+            playerBar.transform = CGAffineTransform(translationX: 0, y: 24).scaledBy(x: 0.96, y: 0.96)
+            FreqaSpring.fluid {
+                self.playerBar.alpha = 1
+                self.playerBar.transform = .identity
+            }
+        } else {
+            let enterOffset: CGFloat = lastMiniSwipeDirection != 0 ? -lastMiniSwipeDirection * 36 : 20
+            lastMiniSwipeDirection = 0
+            trackContentContainer.transform = CGAffineTransform(translationX: enterOffset, y: 0)
+            trackContentContainer.alpha = 0.25
+            FreqaSpring.snappy {
+                self.trackContentContainer.transform = .identity
+                self.trackContentContainer.alpha = 1.0
+            }
+        }
+
         nowPlayingLabel.text = song.title
         artistLabel.text = song.artist
         progressView.progress = 0.0
         updatePlayButtonUI()
         updateLikeButtonUI()
-        ImageLoader.shared.load(
-            song: song,
-            size: 120,
-            into: coverImageView,
-            placeholder: UIImage(systemName: "music.note")
-        )
+        ImageLoader.shared.fetchImage(song: song, size: 120) { [weak self] img in
+            guard let self = self, self.currentPlayingSong?.id == song.id else { return }
+            UIView.transition(with: self.coverImageView, duration: 0.28, options: .transitionCrossDissolve) {
+                self.coverImageView.image = img ?? UIImage(systemName: "music.note")
+            }
+        }
     }
 
     @objc private func updatePlayButtonUI() {
-        let iconName = HiddenPlayerManager.shared.isPlaying ? "pause.fill" : "play.fill"
-        playPauseButton.setImage(UIImage(systemName: iconName), for: .normal)
+        let playing = HiddenPlayerManager.shared.isPlaying
+        let iconName = playing ? "pause.fill" : "play.fill"
+        miniEqView.setAnimating(playing)
+        UIView.transition(with: playPauseButton, duration: 0.18, options: .transitionCrossDissolve) {
+            self.playPauseButton.setImage(UIImage(systemName: iconName), for: .normal)
+        }
     }
 
     @objc private func updateLikeButtonUI() {
@@ -262,12 +326,16 @@ class MainTabBarController: UITabBarController {
     @objc private func toggleLike() {
         guard let song = currentPlayingSong else { return }
         LibraryStore.shared.toggleLike(song)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        FreqaHaptics.light()
+        likeButton.transform = CGAffineTransform(scaleX: 1.32, y: 1.32)
+        FreqaSpring.bouncy { self.likeButton.transform = .identity }
         updateLikeButtonUI()
     }
 
     @objc private func togglePlayPause() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        FreqaHaptics.light()
+        playPauseButton.transform = CGAffineTransform(scaleX: 0.84, y: 0.84)
+        FreqaSpring.bouncy { self.playPauseButton.transform = .identity }
         if HiddenPlayerManager.shared.isPlaying {
             HiddenPlayerManager.shared.pause()
         } else {
@@ -275,18 +343,50 @@ class MainTabBarController: UITabBarController {
         }
     }
 
-    @objc private func handleMiniSwipeLeft() {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        HiddenPlayerManager.shared.skipNext()
-    }
-
-    @objc private func handleMiniSwipeRight() {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        HiddenPlayerManager.shared.skipPrevious()
+    @objc private func handleMiniPan(_ gesture: UIPanGestureRecognizer) {
+        let tx = gesture.translation(in: playerBar).x
+        let vx = gesture.velocity(in: playerBar).x
+        switch gesture.state {
+        case .changed:
+            // Rubber-banded finger tracking on the mini-player content
+            let damped = tx * 0.62
+            trackContentContainer.transform = CGAffineTransform(translationX: damped, y: 0)
+            trackContentContainer.alpha = max(0.35, 1.0 - abs(tx) / 220.0)
+        case .ended, .cancelled:
+            if tx < -55 || vx < -420 {
+                lastMiniSwipeDirection = -1
+                FreqaHaptics.medium()
+                UIView.animate(withDuration: 0.16, animations: {
+                    self.trackContentContainer.transform = CGAffineTransform(translationX: -80, y: 0)
+                    self.trackContentContainer.alpha = 0
+                }) { _ in
+                    HiddenPlayerManager.shared.skipNext()
+                }
+            } else if tx > 55 || vx > 420 {
+                lastMiniSwipeDirection = 1
+                FreqaHaptics.medium()
+                UIView.animate(withDuration: 0.16, animations: {
+                    self.trackContentContainer.transform = CGAffineTransform(translationX: 80, y: 0)
+                    self.trackContentContainer.alpha = 0
+                }) { _ in
+                    HiddenPlayerManager.shared.skipPrevious()
+                }
+            } else {
+                FreqaSpring.snappy {
+                    self.trackContentContainer.transform = .identity
+                    self.trackContentContainer.alpha = 1.0
+                }
+            }
+        default:
+            break
+        }
     }
 
     @objc private func expandPlayer() {
         guard let song = currentPlayingSong else { return }
+        FreqaHaptics.soft()
+        playerBar.transform = CGAffineTransform(scaleX: 0.97, y: 0.97)
+        FreqaSpring.snappy { self.playerBar.transform = .identity }
         let playerVC = PlayerViewController()
         playerVC.song = song
         playerVC.modalPresentationStyle = .pageSheet

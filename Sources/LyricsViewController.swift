@@ -469,14 +469,22 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
         }
 
         if activeIndex != currentLineIndex && activeIndex >= 0 {
-            let previousIndex = currentLineIndex
             currentLineIndex = activeIndex
 
-            if previousIndex >= 0, let prevCell = tableView.cellForRow(at: IndexPath(row: previousIndex, section: 0)) as? LyricCell {
-                prevCell.configure(line: lyrics[previousIndex], isActive: false, currentTime: currentAdjustedTime, isShareMode: isSelectingLinesToShare, isSelectedForShare: selectedShareIndices.contains(previousIndex), animated: true)
-            }
-            if let activeCell = tableView.cellForRow(at: IndexPath(row: activeIndex, section: 0)) as? LyricCell {
-                activeCell.configure(line: lyrics[activeIndex], isActive: true, currentTime: currentAdjustedTime, isShareMode: isSelectingLinesToShare, isSelectedForShare: selectedShareIndices.contains(activeIndex), animated: true)
+            // Apple Music-style staggered fluid spring cascade across all visible lyric lines
+            for path in tableView.indexPathsForVisibleRows ?? [] {
+                if let cell = tableView.cellForRow(at: path) as? LyricCell {
+                    let dist = abs(path.row - activeIndex)
+                    cell.configure(
+                        line: lyrics[path.row],
+                        isActive: path.row == activeIndex,
+                        distanceFromActive: dist,
+                        currentTime: currentAdjustedTime,
+                        isShareMode: isSelectingLinesToShare,
+                        isSelectedForShare: selectedShareIndices.contains(path.row),
+                        animated: true
+                    )
+                }
             }
 
             // Recalculate multi-line row heights smoothly so 2+ line lyrics NEVER truncate with "..."
@@ -491,7 +499,15 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
         } else if activeIndex >= 0 {
             let activePath = IndexPath(row: activeIndex, section: 0)
             if let cell = tableView.cellForRow(at: activePath) as? LyricCell {
-                cell.configure(line: lyrics[activeIndex], isActive: true, currentTime: currentAdjustedTime, isShareMode: isSelectingLinesToShare, isSelectedForShare: selectedShareIndices.contains(activeIndex), animated: false)
+                cell.configure(
+                    line: lyrics[activeIndex],
+                    isActive: true,
+                    distanceFromActive: 0,
+                    currentTime: currentAdjustedTime,
+                    isShareMode: isSelectingLinesToShare,
+                    isSelectedForShare: selectedShareIndices.contains(activeIndex),
+                    animated: false
+                )
             }
         }
     }
@@ -503,9 +519,11 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "LyricCell", for: indexPath) as! LyricCell
         let line = lyrics[indexPath.row]
+        let dist = currentLineIndex >= 0 ? abs(indexPath.row - currentLineIndex) : 1
         cell.configure(
             line: line,
             isActive: indexPath.row == currentLineIndex,
+            distanceFromActive: dist,
             currentTime: currentAdjustedTime,
             isShareMode: isSelectingLinesToShare,
             isSelectedForShare: selectedShareIndices.contains(indexPath.row),
@@ -601,7 +619,7 @@ class LyricCell: UITableViewCell {
         }
     }
 
-    func configure(line: LyricLine, isActive: Bool, currentTime: Double, isShareMode: Bool = false, isSelectedForShare: Bool = false, animated: Bool = false) {
+    func configure(line: LyricLine, isActive: Bool, distanceFromActive: Int = 1, currentTime: Double, isShareMode: Bool = false, isSelectedForShare: Bool = false, animated: Bool = false) {
         currentlyActive = isActive
 
         let baseFont = UIFont.systemFont(ofSize: 24, weight: isActive ? .heavy : .bold)
@@ -615,7 +633,8 @@ class LyricCell: UITableViewCell {
             lyricLabel.attributedText = nil
             lyricLabel.text = line.text
             lyricLabel.font = baseFont
-            lyricLabel.textColor = UIColor.white.withAlphaComponent(0.75)
+            let depthAlpha: CGFloat = distanceFromActive <= 1 ? 0.56 : (distanceFromActive == 2 ? 0.36 : 0.24)
+            lyricLabel.textColor = UIColor.white.withAlphaComponent(depthAlpha)
         } else if line.words.isEmpty {
             lyricLabel.attributedText = nil
             lyricLabel.text = line.text

@@ -1,11 +1,13 @@
 import UIKit
 
-/// Reusable song row cell with 48x48 rounded album artwork on the left, title, artist/album subtitle,
-/// status icon (liked/downloaded), and an inline ••• menu button.
+/// Reusable song row cell with 48x48 rounded album artwork, living equalizer badge when playing,
+/// tactile spring press feedback, status icon, and inline ••• menu button.
 class SongRowCell: UITableViewCell {
     static let reuseId = "SongRowCell"
 
     private let artworkView = UIImageView()
+    private let eqOverlay = UIView()
+    private let eqView = AnimatedEqualizerView()
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
     private let badgeView = UIImageView()
@@ -20,14 +22,25 @@ class SongRowCell: UITableViewCell {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     private func setupUI() {
+        selectionStyle = .none
+
         artworkView.translatesAutoresizingMaskIntoConstraints = false
         artworkView.contentMode = .scaleAspectFill
-        artworkView.layer.cornerRadius = 8
+        artworkView.layer.cornerRadius = 9
         artworkView.layer.cornerCurve = .continuous
         artworkView.clipsToBounds = true
         artworkView.backgroundColor = .secondarySystemFill
         artworkView.tintColor = .secondaryLabel
         contentView.addSubview(artworkView)
+
+        eqOverlay.translatesAutoresizingMaskIntoConstraints = false
+        eqOverlay.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        eqOverlay.isHidden = true
+        artworkView.addSubview(eqOverlay)
+
+        eqView.translatesAutoresizingMaskIntoConstraints = false
+        eqView.barColor = .spotifyGreen
+        eqOverlay.addSubview(eqView)
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
@@ -69,6 +82,16 @@ class SongRowCell: UITableViewCell {
             artworkView.topAnchor.constraint(greaterThanOrEqualTo: contentView.topAnchor, constant: 8),
             artworkView.bottomAnchor.constraint(lessThanOrEqualTo: contentView.bottomAnchor, constant: -8),
 
+            eqOverlay.topAnchor.constraint(equalTo: artworkView.topAnchor),
+            eqOverlay.bottomAnchor.constraint(equalTo: artworkView.bottomAnchor),
+            eqOverlay.leadingAnchor.constraint(equalTo: artworkView.leadingAnchor),
+            eqOverlay.trailingAnchor.constraint(equalTo: artworkView.trailingAnchor),
+
+            eqView.centerXAnchor.constraint(equalTo: eqOverlay.centerXAnchor),
+            eqView.centerYAnchor.constraint(equalTo: eqOverlay.centerYAnchor),
+            eqView.widthAnchor.constraint(equalToConstant: 16),
+            eqView.heightAnchor.constraint(equalToConstant: 16),
+
             textStack.leadingAnchor.constraint(equalTo: artworkView.trailingAnchor, constant: 12),
             textStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             textStack.trailingAnchor.constraint(equalTo: moreButton.leadingAnchor, constant: -6),
@@ -80,16 +103,32 @@ class SongRowCell: UITableViewCell {
         ])
     }
 
+    override func setHighlighted(_ highlighted: Bool, animated: Bool) {
+        super.setHighlighted(highlighted, animated: animated)
+        FreqaSpring.snappy {
+            self.contentView.transform = highlighted ? CGAffineTransform(scaleX: 0.97, y: 0.97) : .identity
+            self.contentView.alpha = highlighted ? 0.78 : 1.0
+        }
+    }
+
     override func prepareForReuse() {
         super.prepareForReuse()
         ImageLoader.shared.cancelLoad(for: artworkView)
         artworkView.image = nil
+        eqOverlay.isHidden = true
+        eqView.setAnimating(false)
+        contentView.transform = .identity
+        contentView.alpha = 1.0
         onMoreTapped = nil
     }
 
     func configure(with song: Song, isNowPlaying: Bool = false, showMoreButton: Bool = true, onMore: (() -> Void)? = nil) {
+        let activePlaying = isNowPlaying || (HiddenPlayerManager.shared.currentSong?.id == song.id)
         titleLabel.text = song.title
-        titleLabel.textColor = isNowPlaying ? .spotifyGreen : .label
+        titleLabel.textColor = activePlaying ? .spotifyGreen : .label
+
+        eqOverlay.isHidden = !activePlaying
+        eqView.setAnimating(activePlaying && HiddenPlayerManager.shared.isPlaying)
 
         if let album = song.album, !album.isEmpty, album.caseInsensitiveCompare(song.title) != .orderedSame {
             subtitleLabel.text = "\(song.artist) • \(album)"
@@ -123,6 +162,7 @@ class SongRowCell: UITableViewCell {
     }
 
     @objc private func morePressed() {
+        FreqaHaptics.light()
         onMoreTapped?()
     }
 }
