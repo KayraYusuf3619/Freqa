@@ -181,7 +181,7 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
             default:
                 cell.textLabel?.text = "Discord Rich Presence"
                 let hasRPC = DiscordRPCManager.shared.isConfigured
-                cell.detailTextLabel?.text = hasRPC ? "Connected ✓" : "Connect"
+                cell.detailTextLabel?.text = hasRPC ? DiscordRPCManager.shared.connectionStatusText : "Connect"
                 cell.detailTextLabel?.textColor = hasRPC ? .spotifyGreen : .systemBlue
             }
 

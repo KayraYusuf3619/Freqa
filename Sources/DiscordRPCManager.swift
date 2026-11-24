@@ -1,11 +1,15 @@
 import Foundation
+import UIKit
 
-/// Connects directly to Discord Gateway WebSocket (v10) to display live
-/// "Listening to Freqa" Rich Presence on the user's Discord profile.
+/// Real-time Discord Gateway v10 Rich Presence ("Listening to Freqa") on the user's profile.
 final class DiscordRPCManager: NSObject, URLSessionWebSocketDelegate {
     static let shared = DiscordRPCManager()
 
+    static let statusChangedNotification = Notification.Name("FreqaDiscordRPCStatusChanged")
+
     private let tokenKey = "Freqa_DiscordUserToken"
+    private let usernameKey = "Freqa_DiscordUsername"
+
     private var webSocketTask: URLSessionWebSocketTask?
     private var session: URLSession?
     private var heartbeatTimer: Timer?
@@ -16,6 +20,19 @@ final class DiscordRPCManager: NSObject, URLSessionWebSocketDelegate {
     private var pendingDuration: Double = 0
     private var pendingElapsed: Double = 0
 
+    private(set) var connectionStatusText: String = "Not Connected"
+
+    var connectedUsername: String? {
+        get { UserDefaults.standard.string(forKey: usernameKey) }
+        set {
+            if let v = newValue, !v.isEmpty {
+                UserDefaults.standard.set(v, forKey: usernameKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: usernameKey)
+            }
+        }
+    }
+
     var userToken: String? {
         get {
             let t = UserDefaults.standard.string(forKey: tokenKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -25,7 +42,9 @@ final class DiscordRPCManager: NSObject, URLSessionWebSocketDelegate {
             let trimmed = newValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if trimmed.isEmpty {
                 UserDefaults.standard.removeObject(forKey: tokenKey)
+                connectedUsername = nil
                 disconnect()
+                updateStatus("Not Connected")
             } else {
                 UserDefaults.standard.set(trimmed, forKey: tokenKey)
                 disconnect()
@@ -36,6 +55,54 @@ final class DiscordRPCManager: NSObject, URLSessionWebSocketDelegate {
 
     var isConfigured: Bool {
         return userToken != nil
+    }
+
+    private override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+        if userToken != nil {
+            updateStatus(connectedUsername != nil ? "@\(connectedUsername!) • Ready" : "Ready")
+        }
+    }
+
+    @objc private func handleForeground() {
+        if userToken != nil && !isIdentified && !isConnecting && pendingSong != nil {
+            connectIfNeeded()
+        }
+    }
+
+    private func updateStatus(_ text: String) {
+        DispatchQueue.main.async {
+            self.connectionStatusText = text
+            NotificationCenter.default.post(name: DiscordRPCManager.statusChangedNotification, object: nil)
+            NotificationCenter.default.post(name: .audioSettingsChanged, object: nil)
+        }
+    }
+
+    /// Verifies a captured Discord token via /api/v9/users/@me and returns the username if valid.
+    func verifyToken(_ token: String, completion: @escaping (String?) -> Void) {
+        guard let url = URL(string: "https://discord.com/api/v9/users/@me") else {
+            DispatchQueue.main.async { completion(nil) }
+            return
+        }
+        var req = URLRequest(url: url)
+        req.setValue(token, forHTTPHeaderField: "Authorization")
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { data, response, _ in
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let username = json["username"] as? String else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            DispatchQueue.main.async { completion(username) }
+        }.resume()
     }
 
     func updatePresence(song: Song?, isPlaying: Bool, elapsed: Double, duration: Double) {
@@ -62,6 +129,7 @@ final class DiscordRPCManager: NSObject, URLSessionWebSocketDelegate {
         guard let url = URL(string: "wss://gateway.discord.gg/?v=10&encoding=json") else { return }
 
         isConnecting = true
+        updateStatus("Connecting...")
         let config = URLSessionConfiguration.default
         session = URLSession(configuration: config, delegate: self, delegateQueue: OperationQueue.main)
         webSocketTask = session?.webSocketTask(with: url)
@@ -78,7 +146,6 @@ final class DiscordRPCManager: NSObject, URLSessionWebSocketDelegate {
         webSocketTask = nil
     }
 
-    // MARK: - WebSocket Receive Loop
     private func receiveNextMessage() {
         webSocketTask?.receive { [weak self] result in
             guard let self = self else { return }
@@ -96,18 +163,25 @@ final class DiscordRPCManager: NSObject, URLSessionWebSocketDelegate {
                 }
                 self.receiveNextMessage()
             case .failure:
-                self.handleDisconnect()
+                self.handleDisconnect(closeCode: nil)
             }
         }
     }
 
-    private func handleDisconnect() {
+    private func handleDisconnect(closeCode: Int?) {
         heartbeatTimer?.invalidate()
         heartbeatTimer = nil
         isIdentified = false
         isConnecting = false
+
+        if closeCode == 4004 {
+            updateStatus("Session Expired — Reconnect")
+            return
+        }
+
         if pendingSong != nil && userToken != nil {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            updateStatus("Reconnecting...")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
                 self?.connectIfNeeded()
             }
         }
@@ -129,10 +203,20 @@ final class DiscordRPCManager: NSObject, URLSessionWebSocketDelegate {
                 startHeartbeat(intervalSeconds: max(10.0, intervalMs / 1000.0))
                 sendIdentify()
             }
+        case 1: // Server requested immediate heartbeat
+            sendHeartbeat()
         case 0: // Dispatch
             if let eventType = json["t"] as? String, eventType == "READY" {
                 isIdentified = true
                 isConnecting = false
+                if let d = json["d"] as? [String: Any],
+                   let user = d["user"] as? [String: Any],
+                   let uname = user["username"] as? String {
+                    connectedUsername = uname
+                    updateStatus("Live (@\(uname))")
+                } else {
+                    updateStatus("Live on Profile ✓")
+                }
                 if let song = pendingSong {
                     sendListeningPresence(song: song, elapsed: pendingElapsed, duration: pendingDuration)
                 }
@@ -152,27 +236,60 @@ final class DiscordRPCManager: NSObject, URLSessionWebSocketDelegate {
     private func startHeartbeat(intervalSeconds: Double) {
         heartbeatTimer?.invalidate()
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: intervalSeconds, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            let payload: [String: Any] = ["op": 1, "d": self.lastSequence as Any]
-            self.sendJSON(payload)
+            self?.sendHeartbeat()
         }
         if let timer = heartbeatTimer {
             RunLoop.main.add(timer, forMode: .common)
         }
     }
 
+    private func sendHeartbeat() {
+        let payload: [String: Any] = ["op": 1, "d": lastSequence ?? NSNull()]
+        sendJSON(payload)
+    }
+
+    private func buildPresenceDict(song: Song?, elapsed: Double, duration: Double) -> [String: Any] {
+        var activities: [[String: Any]] = []
+        if let song = song {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let startMs = nowMs - Int64(max(0, elapsed) * 1000)
+            var timestamps: [String: Int64] = ["start": startMs]
+            if duration > 1 {
+                timestamps["end"] = startMs + Int64(duration * 1000)
+            }
+            var activity: [String: Any] = [
+                "name": "Freqa",
+                "type": 2, // Listening
+                "details": song.title,
+                "state": song.artist,
+                "timestamps": timestamps
+            ]
+            if let album = song.album, !album.isEmpty {
+                activity["assets"] = ["large_text": album]
+            }
+            activities.append(activity)
+        }
+        return [
+            "since": 0,
+            "activities": activities,
+            "status": "online",
+            "afk": false
+        ]
+    }
+
     private func sendIdentify() {
         guard let token = userToken else { return }
+        let presence = buildPresenceDict(song: pendingSong, elapsed: pendingElapsed, duration: pendingDuration)
         let payload: [String: Any] = [
             "op": 2,
             "d": [
                 "token": token,
-                "capabilities": 16381,
                 "properties": [
-                    "$os": "iOS",
-                    "$browser": "Discord iOS",
-                    "$device": "iPhone"
+                    "os": "iOS",
+                    "browser": "Discord iOS",
+                    "device": "iPhone"
                 ],
+                "presence": presence,
                 "compress": false
             ]
         ]
@@ -180,47 +297,15 @@ final class DiscordRPCManager: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func sendListeningPresence(song: Song, elapsed: Double, duration: Double) {
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let startMs = nowMs - Int64(max(0, elapsed) * 1000)
-        var timestamps: [String: Int64] = ["start": startMs]
-        if duration > 1 {
-            timestamps["end"] = startMs + Int64(duration * 1000)
-        }
-
-        var activity: [String: Any] = [
-            "name": "Freqa",
-            "type": 2, // 2 = Listening (shows "Listening to Freqa" on profile)
-            "details": song.title,
-            "state": "by \(song.artist)",
-            "timestamps": timestamps
-        ]
-        if let album = song.album, !album.isEmpty {
-            activity["assets"] = ["large_text": album]
-        }
-
-        let payload: [String: Any] = [
-            "op": 3,
-            "d": [
-                "since": NSNull(),
-                "activities": [activity],
-                "status": "online",
-                "afk": false
-            ]
-        ]
+        let presence = buildPresenceDict(song: song, elapsed: elapsed, duration: duration)
+        let payload: [String: Any] = ["op": 3, "d": presence]
         sendJSON(payload)
     }
 
     private func sendClearPresence() {
         guard isIdentified else { return }
-        let payload: [String: Any] = [
-            "op": 3,
-            "d": [
-                "since": NSNull(),
-                "activities": [],
-                "status": "online",
-                "afk": false
-            ]
-        ]
+        let presence = buildPresenceDict(song: nil, elapsed: 0, duration: 0)
+        let payload: [String: Any] = ["op": 3, "d": presence]
         sendJSON(payload)
     }
 
@@ -230,8 +315,7 @@ final class DiscordRPCManager: NSObject, URLSessionWebSocketDelegate {
         webSocketTask?.send(.string(str)) { _ in }
     }
 
-    // MARK: - URLSessionWebSocketDelegate
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-        handleDisconnect()
+        handleDisconnect(closeCode: closeCode.rawValue)
     }
 }
