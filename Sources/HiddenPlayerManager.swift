@@ -30,6 +30,15 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         let headers: [String: String]
         let cachedAt: Date
     }
+    private lazy var innerTubeSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.timeoutIntervalForRequest = 4.5
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg)
+    }()
+    private var audioSessionActivated = false
+    private var backupStream: (songId: String, url: URL, headers: [String: String])?
     private var streamCache: [String: CachedStream] = [:]
     private var preloadedSongId: String?
     private var preloadedURL: URL?
@@ -71,10 +80,12 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     }
 
     private func setupAudioSession() {
+        guard !audioSessionActivated else { return }
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default, options: [])
             try session.setActive(true)
+            audioSessionActivated = true
             DispatchQueue.main.async {
                 UIApplication.shared.beginReceivingRemoteControlEvents()
             }
@@ -549,6 +560,17 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
     }
 
+    /// Quietly resolves and caches direct audio stream URLs for the top tracks so tapping plays nearly instantly.
+    func prefetchStreamURLs(for songs: [Song]) {
+        let candidates = songs.filter { !$0.isLocalImport && DownloadManager.shared.localFileURL(for: $0.id) == nil }
+        for song in candidates.prefix(3) {
+            if let cached = streamCache[song.id], Date().timeIntervalSince(cached.cachedAt) < 1500 {
+                continue
+            }
+            resolveNativeStreamURL(for: song) { _, _ in }
+        }
+    }
+
     private func resolveNativeStreamURL(for song: Song, completion: @escaping (URL?, [String: String]) -> Void) {
         if let cached = streamCache[song.id], Date().timeIntervalSince(cached.cachedAt) < 1500 {
             DispatchQueue.main.async { completion(cached.url, cached.headers) }
@@ -561,27 +583,27 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
         let clients: [(ua: String, clientDict: [String: Any])] = [
             (
-                "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)",
+                "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
                 [
-                    "clientName": "IOS",
-                    "clientVersion": "19.45.4",
-                    "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iPhone",
-                    "osVersion": "17.5.1.21F90",
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": "1.65.10",
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "osName": "Android",
+                    "osVersion": "12L",
                     "hl": "en",
                     "gl": "US"
                 ]
             ),
             (
-                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
                 [
-                    "clientName": "ANDROID_VR",
-                    "clientVersion": "1.60.19",
-                    "deviceMake": "Oculus",
-                    "deviceModel": "Quest 3",
-                    "osName": "Android",
-                    "osVersion": "12L",
+                    "clientName": "IOS",
+                    "clientVersion": "20.10.4",
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "18.3.2.22D82",
                     "hl": "en",
                     "gl": "US"
                 ]
@@ -617,7 +639,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             ]
             request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-            URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
+            innerTubeSession.dataTask(with: request) { [weak self] data, _, _ in
                 var foundURL: URL?
                 if let data = data,
                    let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -641,15 +663,23 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 }
 
                 lock.lock()
-                if let winURL = foundURL, !completed {
-                    completed = true
-                    lock.unlock()
+                if let winURL = foundURL {
                     let headers = ["User-Agent": client.ua]
-                    DispatchQueue.main.async {
-                        self?.streamCache[song.id] = CachedStream(url: winURL, headers: headers, cachedAt: Date())
-                        completion(winURL, headers)
+                    if !completed {
+                        completed = true
+                        lock.unlock()
+                        DispatchQueue.main.async {
+                            self?.streamCache[song.id] = CachedStream(url: winURL, headers: headers, cachedAt: Date())
+                            completion(winURL, headers)
+                        }
+                        return
+                    } else {
+                        lock.unlock()
+                        DispatchQueue.main.async {
+                            self?.backupStream = (songId: song.id, url: winURL, headers: headers)
+                        }
+                        return
                     }
-                    return
                 }
                 remaining -= 1
                 let allFailed = (!completed && remaining == 0)
@@ -806,7 +836,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             }
             playerItem = AVPlayerItem(asset: asset)
         }
-        playerItem.preferredForwardBufferDuration = 2.0
+        playerItem.preferredForwardBufferDuration = 1.0
 
         let newPlayer = AVPlayer(playerItem: playerItem)
         newPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
@@ -836,7 +866,13 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                         }
                     }
                 } else if item.status == .failed, let fbSong = fallbackSong {
-                    self.startWebViewFallback(for: fbSong, loadToken: loadToken)
+                    if let backup = self.backupStream, backup.songId == fbSong.id {
+                        self.backupStream = nil
+                        self.streamCache[fbSong.id] = CachedStream(url: backup.url, headers: backup.headers, cachedAt: Date())
+                        self.startNativeAVPlayer(with: backup.url, headers: backup.headers, startAt: startAt, fallbackSong: fbSong, loadToken: loadToken, fadeInDuration: fadeInDuration)
+                    } else {
+                        self.startWebViewFallback(for: fbSong, loadToken: loadToken)
+                    }
                 }
             }
         }

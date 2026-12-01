@@ -403,6 +403,46 @@ final class LibraryStore {
         }
     }
 
+
+    // MARK: - Custom Playlist Cover Photos
+    private var playlistCoversDirectory: URL {
+        let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("PlaylistCovers", isDirectory: true)
+        if !fileManager.fileExists(atPath: dir.path) {
+            try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private func coverFileURL(forPlaylistId id: String) -> URL {
+        let safe = id.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        return playlistCoversDirectory.appendingPathComponent("\(safe).jpg")
+    }
+
+    func customCoverImage(forPlaylistId id: String) -> UIImage? {
+        let url = coverFileURL(forPlaylistId: id)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return UIImage(data: data)
+    }
+
+    func setCustomCover(_ image: UIImage, forPlaylistId id: String) {
+        let url = coverFileURL(forPlaylistId: id)
+        if let jpeg = image.jpegData(compressionQuality: 0.85) {
+            try? jpeg.write(to: url, options: .atomic)
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .libraryUpdated, object: nil)
+            }
+        }
+    }
+
+    func removeCustomCover(forPlaylistId id: String) {
+        let url = coverFileURL(forPlaylistId: id)
+        try? fileManager.removeItem(at: url)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .libraryUpdated, object: nil)
+        }
+    }
+
     // MARK: - Sorting Helper
     func sortSongs(_ songs: [Song], by option: LibrarySortOption) -> [Song] {
         switch option {

@@ -357,7 +357,7 @@ class YouTubeManager {
                 return
             }
 
-            let pageSongs = self.parseSongs(from: json)
+            let pageSongs = self.parsePlaylistSongs(from: json)
             var nextAccumulated = accumulated
             var nextSeen = seenIds
             for s in pageSongs {
@@ -383,6 +383,38 @@ class YouTubeManager {
     }
 
     private func findContinuationToken(in node: Any) -> String? {
+        // Priority 1: Specifically look inside musicPlaylistShelfRenderer / musicPlaylistShelfContinuation / appendContinuationItemsAction
+        if let specific = findSpecificPlaylistContinuation(in: node) {
+            return specific
+        }
+        // Priority 2: General fallback
+        return findAnyContinuationToken(in: node)
+    }
+
+    private func findSpecificPlaylistContinuation(in node: Any) -> String? {
+        if let dict = node as? [String: Any] {
+            if let shelf = dict["musicPlaylistShelfRenderer"] as? [String: Any] {
+                if let tok = findAnyContinuationToken(in: shelf) { return tok }
+            }
+            if let shelfCont = dict["musicPlaylistShelfContinuation"] as? [String: Any] {
+                if let tok = findAnyContinuationToken(in: shelfCont) { return tok }
+            }
+            if let appendAction = dict["appendContinuationItemsAction"] as? [String: Any] {
+                if let tok = findAnyContinuationToken(in: appendAction) { return tok }
+            }
+            for (k, val) in dict {
+                if k == "musicCarouselShelfRenderer" { continue } // skip unrelated suggestions
+                if let found = findSpecificPlaylistContinuation(in: val) { return found }
+            }
+        } else if let arr = node as? [Any] {
+            for item in arr {
+                if let found = findSpecificPlaylistContinuation(in: item) { return found }
+            }
+        }
+        return nil
+    }
+
+    private func findAnyContinuationToken(in node: Any) -> String? {
         if let dict = node as? [String: Any] {
             if let nextData = dict["nextContinuationData"] as? [String: Any],
                let token = nextData["continuation"] as? String, !token.isEmpty {
@@ -392,12 +424,13 @@ class YouTubeManager {
                let token = cmd["token"] as? String, !token.isEmpty {
                 return token
             }
-            for val in dict.values {
-                if let found = findContinuationToken(in: val) { return found }
+            for (k, val) in dict {
+                if k == "musicCarouselShelfRenderer" { continue }
+                if let found = findAnyContinuationToken(in: val) { return found }
             }
         } else if let arr = node as? [Any] {
             for item in arr {
-                if let found = findContinuationToken(in: item) { return found }
+                if let found = findAnyContinuationToken(in: item) { return found }
             }
         }
         return nil
@@ -859,6 +892,29 @@ class YouTubeManager {
         let artist = candidates.first ?? "Unknown Artist"
         let album = explicitAlbum ?? (candidates.count > 1 ? candidates[1] : nil)
         return (artist, album)
+    }
+
+    private func parsePlaylistSongs(from json: Any) -> [Song] {
+        // Prefer parsing strictly from musicPlaylistShelfRenderer / musicPlaylistShelfContinuation / appendContinuationItemsAction
+        var scopedNodes: [Any] = []
+        func collect(_ node: Any) {
+            if let dict = node as? [String: Any] {
+                if let shelf = dict["musicPlaylistShelfRenderer"] { scopedNodes.append(shelf); return }
+                if let cont = dict["musicPlaylistShelfContinuation"] { scopedNodes.append(cont); return }
+                if let act = dict["appendContinuationItemsAction"] { scopedNodes.append(act); return }
+                for (k, v) in dict where k != "musicCarouselShelfRenderer" {
+                    collect(v)
+                }
+            } else if let arr = node as? [Any] {
+                for item in arr { collect(item) }
+            }
+        }
+        collect(json)
+        if !scopedNodes.isEmpty {
+            let scoped = parseSongs(from: scopedNodes)
+            if !scoped.isEmpty { return scoped }
+        }
+        return parseSongs(from: json)
     }
 
     private func parseSongs(from json: Any) -> [Song] {

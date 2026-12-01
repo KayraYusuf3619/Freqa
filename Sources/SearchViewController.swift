@@ -133,6 +133,7 @@ class SearchViewController: UIViewController, UISearchBarDelegate, UICollectionV
             self?.songResults = songs
             self?.playlistResults = playlists
             self?.resultsTableView.reloadData()
+            HiddenPlayerManager.shared.prefetchStreamURLs(for: Array(songs.prefix(3)))
         }
     }
 
