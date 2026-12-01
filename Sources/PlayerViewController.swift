@@ -1498,11 +1498,13 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
 
     @objc private func downloadTapped() {
         guard let song = song, !DownloadManager.shared.isSongDownloaded(song.id) else { return }
-        let config = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-        downloadButton.setImage(UIImage(systemName: "arrow.down.circle.dotted", withConfiguration: config), for: .normal)
-        downloadButton.setTitle("  Starting...", for: .normal)
-        downloadButton.tintColor = .systemYellow
-        DownloadManager.shared.download(song: song)
+        DownloadManager.shared.requestDownload(song: song, from: self, sourceView: downloadButton) { [weak self] fmt in
+            guard let self = self else { return }
+            let config = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+            self.downloadButton.setImage(UIImage(systemName: "arrow.down.circle.dotted", withConfiguration: config), for: .normal)
+            self.downloadButton.setTitle("  \(fmt.shortLabel)...", for: .normal)
+            self.downloadButton.tintColor = .systemYellow
+        }
     }
 
     @objc private func handleDownloadProgress(_ notification: Notification) {

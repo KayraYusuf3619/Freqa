@@ -57,8 +57,9 @@ final class SongContextMenu {
                 })
             } else {
                 sheet.addAction(UIAlertAction(title: "Download Offline", style: .default) { _ in
-                    DownloadManager.shared.download(song: song)
-                    showToast("Downloading \(song.title)...", in: presenter)
+                    DownloadManager.shared.requestDownload(song: song, from: presenter, sourceView: sourceView) { fmt in
+                        showToast("Downloading \(song.title) (\(fmt.shortLabel))...", in: presenter)
+                    }
                 })
             }
         }

@@ -463,10 +463,20 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
         shuffleBtn.layer.cornerRadius = 20
         shuffleBtn.addTarget(self, action: #selector(shuffleAllTapped), for: .touchUpInside)
 
-        let stack = UIStackView(arrangedSubviews: [playBtn, shuffleBtn])
+        let dlBtn = UIButton(type: .system)
+        dlBtn.setTitle("  Download", for: .normal)
+        dlBtn.setImage(UIImage(systemName: "arrow.down.circle.fill"), for: .normal)
+        dlBtn.backgroundColor = .secondarySystemFill
+        dlBtn.tintColor = .spotifyGreen
+        dlBtn.setTitleColor(.label, for: .normal)
+        dlBtn.titleLabel?.font = .systemFont(ofSize: 14, weight: .bold)
+        dlBtn.layer.cornerRadius = 20
+        dlBtn.addTarget(self, action: #selector(downloadAllTapped), for: .touchUpInside)
+
+        let stack = UIStackView(arrangedSubviews: [playBtn, shuffleBtn, dlBtn])
         stack.axis = .horizontal
         stack.distribution = .fillEqually
-        stack.spacing = 12
+        stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
         header.addSubview(stack)
 
@@ -517,8 +527,7 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
 
     @objc private func downloadAllTapped() {
         guard !songs.isEmpty else { return }
-        DownloadManager.shared.downloadPlaylist(songs)
-        SongContextMenu.showToast("Downloading \(songs.count) songs...", in: self)
+        DownloadManager.shared.requestDownloadPlaylist(songs, from: self)
     }
 
     @objc private func toggleEditMode() {

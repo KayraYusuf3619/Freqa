@@ -1,7 +1,8 @@
 import UIKit
 import WebKit
+import UniformTypeIdentifiers
 
-class SettingsViewController: UIViewController, UITableViewDelegate, UITableViewDataSource {
+class SettingsViewController: UIViewController, UITableViewDelegate, UITableViewDataSource, UIDocumentPickerDelegate {
     let tableView = UITableView(frame: .zero, style: .insetGrouped)
 
     private enum Section: Int, CaseIterable {
@@ -74,7 +75,7 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
         case .playback: return 4
         case .audioAndData: return 4
         case .privacyAndStats: return 3
-        case .storageAndSocial: return 3
+        case .storageAndSocial: return 5
         case .none: return 0
         }
     }
@@ -172,10 +173,16 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
         case .storageAndSocial:
             switch indexPath.row {
             case 0:
+                cell.textLabel?.text = "Download Format"
+                cell.detailTextLabel?.text = mgr.downloadFormatPreference
+            case 1:
+                cell.textLabel?.text = "Download Folder"
+                cell.detailTextLabel?.text = mgr.customDownloadFolderName ?? "Freqa App Storage"
+            case 2:
                 cell.textLabel?.text = "Offline Downloads"
                 let count = DownloadManager.shared.getDownloadedSongs().count
                 cell.detailTextLabel?.text = "\(count) songs (\(DownloadManager.shared.totalDownloadsSizeFormatted()))"
-            case 1:
+            case 3:
                 cell.textLabel?.text = "Clear Streaming & Image Cache"
                 cell.detailTextLabel?.text = nil
             default:
@@ -226,8 +233,12 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
         case .storageAndSocial:
             switch indexPath.row {
             case 0:
-                tabBarController?.selectedIndex = 2
+                showDownloadFormatSheet()
             case 1:
+                handleDownloadFolderTap()
+            case 2:
+                tabBarController?.selectedIndex = 2
+            case 3:
                 clearCache()
             default:
                 handleDiscordTap()
@@ -325,6 +336,64 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
         let alert = UIAlertController(title: "Cache Cleared", message: "Temporary streaming and image cache wiped.", preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "OK", style: .default))
         present(alert, animated: true)
+    }
+
+
+    private func showDownloadFormatSheet() {
+        let current = AudioSettingsManager.shared.downloadFormatPreference
+        let sheet = UIAlertController(
+            title: "Download Format",
+            message: "Choose a default format or ask every time you download.",
+            preferredStyle: .actionSheet
+        )
+        let options: [(String, String)] = [
+            ("Always Ask", "Always Ask"),
+            ("M4A (AAC — Fast & Compact)", "M4A"),
+            ("FLAC (Lossless)", "FLAC"),
+            ("WAV (Uncompressed PCM)", "WAV"),
+            ("ALAC (Apple Lossless)", "ALAC")
+        ]
+        for (title, val) in options {
+            let prefix = (current == val) ? "✓ " : ""
+            sheet.addAction(UIAlertAction(title: "\(prefix)\(title)", style: .default) { _ in
+                AudioSettingsManager.shared.downloadFormatPreference = val
+                self.tableView.reloadData()
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(sheet, animated: true)
+    }
+
+    private func handleDownloadFolderTap() {
+        let sheet = UIAlertController(
+            title: "Download Folder",
+            message: AudioSettingsManager.shared.customDownloadFolderName != nil
+                ? "Currently exporting downloads to: \(AudioSettingsManager.shared.customDownloadFolderName!)"
+                : "Choose a folder in Files to also save downloaded tracks.",
+            preferredStyle: .actionSheet
+        )
+        sheet.addAction(UIAlertAction(title: "Choose Folder in Files...", style: .default) { _ in
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
+            picker.delegate = self
+            picker.allowsMultipleSelection = false
+            self.present(picker, animated: true)
+        })
+        if AudioSettingsManager.shared.customDownloadFolderName != nil {
+            sheet.addAction(UIAlertAction(title: "Reset to Freqa App Storage", style: .destructive) { _ in
+                AudioSettingsManager.shared.clearCustomDownloadFolder()
+                self.tableView.reloadData()
+                SongContextMenu.showToast("Reset to default folder", in: self)
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        present(sheet, animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let folderURL = urls.first else { return }
+        AudioSettingsManager.shared.setCustomDownloadFolder(url: folderURL)
+        tableView.reloadData()
+        SongContextMenu.showToast("Download folder: \(folderURL.lastPathComponent)", in: self)
     }
 
     private func handleDiscordTap() {

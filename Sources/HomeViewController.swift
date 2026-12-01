@@ -404,7 +404,7 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
                 if DownloadManager.shared.isSongDownloaded(song.id) {
                     DownloadManager.shared.deleteDownload(for: song)
                 } else {
-                    DownloadManager.shared.download(song: song)
+                    DownloadManager.shared.requestDownload(song: song, from: self)
                 }
             }
             return UIMenu(title: song.title, children: [likeAction, playNextAction, queueAction, radioAction, playlistAction, downloadAction])

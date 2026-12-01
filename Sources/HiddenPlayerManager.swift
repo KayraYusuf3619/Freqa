@@ -24,10 +24,19 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private var activeLoadToken = UUID()
     private var hasHandedOffWebStreamToNative = false
 
-    // Next-track preloading for instant, freeze-free transitions & true overlapping crossfade
+    // Fast stream URL cache (valid 25 min) + pre-warmed AVPlayerItem for <1s start & true overlapping crossfade
+    private struct CachedStream {
+        let url: URL
+        let headers: [String: String]
+        let cachedAt: Date
+    }
+    private var streamCache: [String: CachedStream] = [:]
     private var preloadedSongId: String?
     private var preloadedURL: URL?
     private var preloadedHeaders: [String: String] = [:]
+    private var preloadedPlayerItem: AVPlayerItem?
+    private var preloadedPlayerItemSongId: String?
+    private var nextShuffledIndex: Int?
     private var isPreloadingNext = false
 
     // Live Deciphered Stream URL (Used by DownloadManager for instant downloads)
@@ -376,7 +385,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             return
         }
 
-        // 2. Instant Preloaded Stream URL (Zero freeze / seamless crossfade!)
+        // 2. Instant Pre-Warmed / Cached Stream URL (Zero freeze / true overlapping crossfade!)
         if preloadedSongId == song.id, let readyURL = preloadedURL {
             let readyHeaders = preloadedHeaders
             preloadedSongId = nil
@@ -386,6 +395,13 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             if let ua = readyHeaders["User-Agent"] { currentStreamUserAgent = ua }
             NotificationCenter.default.post(name: .streamURLResolved, object: readyURL)
             startNativeAVPlayer(with: readyURL, headers: readyHeaders, startAt: 0, fallbackSong: song, loadToken: loadToken, fadeInDuration: crossfadeDuration)
+            return
+        }
+        if let cached = streamCache[song.id], Date().timeIntervalSince(cached.cachedAt) < 1500 {
+            currentStreamURL = cached.url
+            if let ua = cached.headers["User-Agent"] { currentStreamUserAgent = ua }
+            NotificationCenter.default.post(name: .streamURLResolved, object: cached.url)
+            startNativeAVPlayer(with: cached.url, headers: cached.headers, startAt: 0, fallbackSong: song, loadToken: loadToken, fadeInDuration: crossfadeDuration)
             return
         }
 
@@ -472,16 +488,54 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private func peekNextSongForPreload() -> Song? {
         if let first = upNextQueue.first { return first }
         guard !queue.isEmpty else { return nil }
-        if shuffleMode == .off {
-            if currentIndex + 1 < queue.count { return queue[currentIndex + 1] }
-            if repeatMode == .all { return queue[0] }
+        if shuffleMode != .off && queue.count > 1 {
+            if let idx = nextShuffledIndex, idx >= 0, idx < queue.count, idx != currentIndex {
+                return queue[idx]
+            }
+            var pick = currentIndex
+            var tries = 0
+            while pick == currentIndex && tries < 10 {
+                pick = Int.random(in: 0..<queue.count)
+                tries += 1
+            }
+            nextShuffledIndex = pick
+            return queue[pick]
         }
+        if currentIndex + 1 < queue.count { return queue[currentIndex + 1] }
+        if repeatMode == .all { return queue[0] }
         return nil
+    }
+
+    private func prewarmPlayerItem(for songId: String, url: URL, headers: [String: String]?) {
+        let asset: AVURLAsset
+        if let headers = headers, !headers.isEmpty {
+            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        } else {
+            asset = AVURLAsset(url: url)
+        }
+        asset.loadValuesAsynchronously(forKeys: ["playable", "duration"], completionHandler: nil)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredForwardBufferDuration = 3.0
+        preloadedPlayerItem = item
+        preloadedPlayerItemSongId = songId
     }
 
     private func preloadNextTrackIfNeeded() {
         guard !isPreloadingNext, let nextSong = peekNextSongForPreload() else { return }
-        if preloadedSongId == nextSong.id || DownloadManager.shared.localFileURL(for: nextSong.id) != nil { return }
+        if let localURL = DownloadManager.shared.localFileURL(for: nextSong.id) {
+            if preloadedPlayerItemSongId != nextSong.id {
+                prewarmPlayerItem(for: nextSong.id, url: localURL, headers: nil)
+            }
+            return
+        }
+        if preloadedSongId == nextSong.id && preloadedPlayerItemSongId == nextSong.id { return }
+        if let cached = streamCache[nextSong.id], Date().timeIntervalSince(cached.cachedAt) < 1500 {
+            preloadedSongId = nextSong.id
+            preloadedURL = cached.url
+            preloadedHeaders = cached.headers
+            prewarmPlayerItem(for: nextSong.id, url: cached.url, headers: cached.headers)
+            return
+        }
         isPreloadingNext = true
         resolveNativeStreamURL(for: nextSong) { [weak self] url, headers in
             guard let self = self else { return }
@@ -490,27 +544,25 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 self.preloadedSongId = nextSong.id
                 self.preloadedURL = url
                 self.preloadedHeaders = headers
+                self.prewarmPlayerItem(for: nextSong.id, url: url, headers: headers)
             }
         }
     }
 
     private func resolveNativeStreamURL(for song: Song, completion: @escaping (URL?, [String: String]) -> Void) {
+        if let cached = streamCache[song.id], Date().timeIntervalSince(cached.cachedAt) < 1500 {
+            DispatchQueue.main.async { completion(cached.url, cached.headers) }
+            return
+        }
         guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
             DispatchQueue.main.async { completion(nil, [:]) }
             return
         }
 
-        let iosUA = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 8.0
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(iosUA, forHTTPHeaderField: "User-Agent")
-
-        let payload: [String: Any] = [
-            "videoId": song.id,
-            "context": [
-                "client": [
+        let clients: [(ua: String, clientDict: [String: Any])] = [
+            (
+                "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)",
+                [
                     "clientName": "IOS",
                     "clientVersion": "19.45.4",
                     "deviceMake": "Apple",
@@ -520,52 +572,95 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                     "hl": "en",
                     "gl": "US"
                 ]
-            ],
-            "contentCheckOk": true,
-            "racyCheckOk": true
+            ),
+            (
+                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                [
+                    "clientName": "ANDROID_VR",
+                    "clientVersion": "1.60.19",
+                    "deviceMake": "Oculus",
+                    "deviceModel": "Quest 3",
+                    "osName": "Android",
+                    "osVersion": "12L",
+                    "hl": "en",
+                    "gl": "US"
+                ]
+            )
         ]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        URLSession.shared.dataTask(with: request) { data, _, _ in
-            guard let data = data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let streamingData = json["streamingData"] as? [String: Any] else {
-                DispatchQueue.main.async { completion(nil, [:]) }
-                return
-            }
+        let lock = NSLock()
+        var completed = false
+        var remaining = clients.count
 
-            let headers = ["User-Agent": iosUA]
-            let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] ?? []
-            let muxed = streamingData["formats"] as? [[String: Any]] ?? []
-            let allFormats = adaptive + muxed
+        let quality = AudioSettingsManager.shared.audioQuality
+        let preferredItags: [Int]
+        if quality == "Low" {
+            preferredItags = [139, 140, 18]
+        } else if quality == "Normal" {
+            preferredItags = [140, 18, 139]
+        } else {
+            preferredItags = [141, 140, 18]
+        }
 
-            let quality = AudioSettingsManager.shared.audioQuality
-            let preferredItags: [Int]
-            if quality == "Low" {
-                preferredItags = [139, 140, 18]
-            } else if quality == "Normal" {
-                preferredItags = [140, 18, 139]
-            } else {
-                preferredItags = [141, 140, 18]
-            }
+        for client in clients {
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 4.5
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(client.ua, forHTTPHeaderField: "User-Agent")
 
-            for itag in preferredItags {
-                if let match = allFormats.first(where: { ($0["itag"] as? Int) == itag }),
-                   let urlStr = match["url"] as? String,
-                   let streamURL = URL(string: urlStr) {
-                    DispatchQueue.main.async { completion(streamURL, headers) }
+            let payload: [String: Any] = [
+                "videoId": song.id,
+                "context": ["client": client.clientDict],
+                "contentCheckOk": true,
+                "racyCheckOk": true
+            ]
+            request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+            URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
+                var foundURL: URL?
+                if let data = data,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let streamingData = json["streamingData"] as? [String: Any] {
+                    let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] ?? []
+                    let muxed = streamingData["formats"] as? [[String: Any]] ?? []
+                    let allFormats = adaptive + muxed
+                    for itag in preferredItags {
+                        if let match = allFormats.first(where: { ($0["itag"] as? Int) == itag }),
+                           let urlStr = match["url"] as? String,
+                           let streamURL = URL(string: urlStr) {
+                            foundURL = streamURL
+                            break
+                        }
+                    }
+                    if foundURL == nil,
+                       let hlsStr = streamingData["hlsManifestUrl"] as? String,
+                       let hlsURL = URL(string: hlsStr) {
+                        foundURL = hlsURL
+                    }
+                }
+
+                lock.lock()
+                if let winURL = foundURL, !completed {
+                    completed = true
+                    lock.unlock()
+                    let headers = ["User-Agent": client.ua]
+                    DispatchQueue.main.async {
+                        self?.streamCache[song.id] = CachedStream(url: winURL, headers: headers, cachedAt: Date())
+                        completion(winURL, headers)
+                    }
                     return
                 }
-            }
+                remaining -= 1
+                let allFailed = (!completed && remaining == 0)
+                if allFailed { completed = true }
+                lock.unlock()
 
-            if let hlsStr = streamingData["hlsManifestUrl"] as? String,
-               let hlsURL = URL(string: hlsStr) {
-                DispatchQueue.main.async { completion(hlsURL, headers) }
-                return
-            }
-
-            DispatchQueue.main.async { completion(nil, [:]) }
-        }.resume()
+                if allFailed {
+                    DispatchQueue.main.async { completion(nil, [:]) }
+                }
+            }.resume()
+        }
     }
 
     private func startWebViewFallback(for song: Song, loadToken: UUID) {
@@ -697,28 +792,25 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         playerItemStatusObserver?.invalidate()
         playerItemStatusObserver = nil
 
-        let asset: AVURLAsset
-        if let headers = headers, !headers.isEmpty {
-            asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        let playerItem: AVPlayerItem
+        if let songId = currentSong?.id, preloadedPlayerItemSongId == songId, let warmItem = preloadedPlayerItem {
+            playerItem = warmItem
+            preloadedPlayerItem = nil
+            preloadedPlayerItemSongId = nil
         } else {
-            asset = AVURLAsset(url: url)
-        }
-
-        let playerItem = AVPlayerItem(asset: asset)
-        playerItem.preferredForwardBufferDuration = 12.0
-
-        playerItemStatusObserver = playerItem.observe(\.status, options: [.new]) { [weak self] item, _ in
-            guard let self = self, self.activeLoadToken == loadToken else { return }
-            if item.status == .failed, let fbSong = fallbackSong {
-                DispatchQueue.main.async {
-                    self.startWebViewFallback(for: fbSong, loadToken: loadToken)
-                }
+            let asset: AVURLAsset
+            if let headers = headers, !headers.isEmpty {
+                asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+            } else {
+                asset = AVURLAsset(url: url)
             }
+            playerItem = AVPlayerItem(asset: asset)
         }
+        playerItem.preferredForwardBufferDuration = 2.0
 
         let newPlayer = AVPlayer(playerItem: playerItem)
         newPlayer.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
-        newPlayer.automaticallyWaitsToMinimizeStalling = true
+        newPlayer.automaticallyWaitsToMinimizeStalling = false
         avPlayer = newPlayer
 
         let targetVolume = targetPlaybackVolume()
@@ -729,10 +821,30 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             newPlayer.seek(to: cm)
         }
 
+        var didStartFadeIn = false
+        let speed = AudioSettingsManager.shared.playbackSpeed
+
+        playerItemStatusObserver = playerItem.observe(\.status, options: [.new, .initial]) { [weak self] item, _ in
+            guard let self = self, self.activeLoadToken == loadToken else { return }
+            DispatchQueue.main.async {
+                if item.status == .readyToPlay {
+                    if self.isPlaying {
+                        newPlayer.playImmediately(atRate: speed)
+                        if fadeInDuration > 0.5 && !didStartFadeIn {
+                            didStartFadeIn = true
+                            self.startFadeIn(player: newPlayer, targetVolume: targetVolume, duration: fadeInDuration)
+                        }
+                    }
+                } else if item.status == .failed, let fbSong = fallbackSong {
+                    self.startWebViewFallback(for: fbSong, loadToken: loadToken)
+                }
+            }
+        }
+
         if isPlaying {
-            newPlayer.play()
-            newPlayer.rate = AudioSettingsManager.shared.playbackSpeed
-            if fadeInDuration > 0.5 {
+            newPlayer.playImmediately(atRate: speed)
+            if fadeInDuration > 0.5 && playerItem.status == .readyToPlay && !didStartFadeIn {
+                didStartFadeIn = true
                 startFadeIn(player: newPlayer, targetVolume: targetVolume, duration: fadeInDuration)
             }
         }
@@ -890,9 +1002,10 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         guard !queue.isEmpty else { return }
 
         if shuffleMode != .off && queue.count > 1 {
-            var nextIdx = currentIndex
+            var nextIdx = nextShuffledIndex ?? currentIndex
+            nextShuffledIndex = nil
             var attempts = 0
-            while nextIdx == currentIndex && attempts < 10 {
+            while (nextIdx == currentIndex || nextIdx < 0 || nextIdx >= queue.count) && attempts < 10 {
                 nextIdx = Int.random(in: 0..<queue.count)
                 attempts += 1
             }

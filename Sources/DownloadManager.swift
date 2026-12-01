@@ -1,6 +1,7 @@
 import Foundation
 import WebKit
 import UIKit
+import AVFoundation
 
 class DownloadManager: NSObject, URLSessionDownloadDelegate {
     static let shared = DownloadManager()
@@ -9,14 +10,16 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
     private var cachedSongs: [Song] = []
     private var downloadedIdSet: Set<String> = []
     private let cacheLock = NSLock()
+    private let transcodeQueue = DispatchQueue(label: "com.freqa.download.transcode", qos: .userInitiated)
 
     private lazy var downloadSession: URLSession = {
         let config = URLSessionConfiguration.default
-        config.httpMaximumConnectionsPerHost = 3
+        config.httpMaximumConnectionsPerHost = 4
         return URLSession(configuration: config, delegate: self, delegateQueue: .main)
     }()
 
     private var activeDownloads: [URLSessionTask: Song] = [:]
+    private var requestedFormats: [String: DownloadAudioFormat] = [:]
     private var activeDownloadSongIds: Set<String> = []
     private var pendingSongWaitingForStream: Song?
 
@@ -49,6 +52,52 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         return dir
     }
 
+    // MARK: - Interactive Format Prompt Helpers
+    func requestDownload(song: Song, from presenter: UIViewController, sourceView: UIView? = nil, onStarted: ((DownloadAudioFormat) -> Void)? = nil) {
+        guard !song.isLocalImport, !isSongDownloaded(song.id), !isDownloading(song.id) else { return }
+        if let defaultFmt = AudioSettingsManager.shared.defaultDownloadFormat {
+            download(song: song, format: defaultFmt)
+            onStarted?(defaultFmt)
+            return
+        }
+        presentFormatPicker(title: "Download Format", message: song.title, from: presenter, sourceView: sourceView) { [weak self] chosen in
+            self?.download(song: song, format: chosen)
+            onStarted?(chosen)
+        }
+    }
+
+    func requestDownloadPlaylist(_ songs: [Song], from presenter: UIViewController, sourceView: UIView? = nil) {
+        let eligible = songs.filter { !isSongDownloaded($0.id) && !isDownloading($0.id) && !$0.isLocalImport }
+        guard !eligible.isEmpty else {
+            SongContextMenu.showToast("All songs already downloaded", in: presenter)
+            return
+        }
+        if let defaultFmt = AudioSettingsManager.shared.defaultDownloadFormat {
+            downloadPlaylist(eligible, format: defaultFmt)
+            SongContextMenu.showToast("Downloading \(eligible.count) songs (\(defaultFmt.shortLabel))...", in: presenter)
+            return
+        }
+        presentFormatPicker(title: "Download Playlist (\(eligible.count) songs)", message: "Choose audio format for this playlist", from: presenter, sourceView: sourceView) { [weak self] chosen in
+            self?.downloadPlaylist(eligible, format: chosen)
+            SongContextMenu.showToast("Downloading \(eligible.count) songs (\(chosen.shortLabel))...", in: presenter)
+        }
+    }
+
+    private func presentFormatPicker(title: String, message: String?, from presenter: UIViewController, sourceView: UIView?, onChosen: @escaping (DownloadAudioFormat) -> Void) {
+        let sheet = UIAlertController(title: title, message: message, preferredStyle: .actionSheet)
+        for fmt in DownloadAudioFormat.allCases {
+            sheet.addAction(UIAlertAction(title: fmt.displayTitle, style: .default) { _ in
+                onChosen(fmt)
+            })
+        }
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = sourceView ?? presenter.view
+            pop.sourceRect = sourceView?.bounds ?? CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
+        }
+        presenter.present(sheet, animated: true)
+    }
+
     // MARK: - Offline Artwork & Lyrics Storage
     func localArtworkImage(for songId: String) -> UIImage? {
         let url = offlineArtworkDirectory().appendingPathComponent("\(songId).jpg")
@@ -73,15 +122,12 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
     }
 
     private func cacheOfflineMetadata(for song: Song) {
-        // 1. Automatically save album cover artwork offline
         let artURL = offlineArtworkDirectory().appendingPathComponent("\(song.id).jpg")
         ImageLoader.shared.fetchImage(song: song, size: 600) { image in
             if let image = image, let jpeg = image.jpegData(compressionQuality: 0.85) {
                 try? jpeg.write(to: artURL, options: .atomic)
             }
         }
-
-        // 2. Automatically fetch and save synced lyrics offline
         YouTubeManager.shared.fetchLyrics(song: song, provider: "LRCLIB") { [weak self] lines in
             guard lines.count > 1 else { return }
             self?.saveOfflineLyrics(lines, for: song.id)
@@ -174,8 +220,10 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
     }
 
     // MARK: - Download Execution
-    func download(song: Song) {
+    func download(song: Song, format: DownloadAudioFormat? = nil) {
         guard !song.isLocalImport, !isSongDownloaded(song.id), !isDownloading(song.id) else { return }
+        let chosenFormat = format ?? AudioSettingsManager.shared.defaultDownloadFormat ?? .m4a
+        requestedFormats[song.id] = chosenFormat
         activeDownloadSongIds.insert(song.id)
         NotificationCenter.default.post(name: .downloadStarted, object: song.id)
 
@@ -187,7 +235,7 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
 
         if HiddenPlayerManager.shared.currentSong?.id == song.id {
             pendingSongWaitingForStream = song
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                 guard let self = self, self.pendingSongWaitingForStream?.id == song.id else { return }
                 self.pendingSongWaitingForStream = nil
                 if let liveURL = HiddenPlayerManager.shared.currentStreamURL,
@@ -202,9 +250,10 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    func downloadPlaylist(_ songs: [Song]) {
+    func downloadPlaylist(_ songs: [Song], format: DownloadAudioFormat? = nil) {
+        let chosenFormat = format ?? AudioSettingsManager.shared.defaultDownloadFormat ?? .m4a
         for song in songs where !isSongDownloaded(song.id) && !isDownloading(song.id) && !song.isLocalImport {
-            download(song: song)
+            download(song: song, format: chosenFormat)
         }
     }
 
@@ -278,7 +327,7 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
             }
 
             let formats = (streamingData["adaptiveFormats"] as? [[String: Any]] ?? []) + (streamingData["formats"] as? [[String: Any]] ?? [])
-            let preferredItags: [Int] = AudioSettingsManager.shared.audioQuality == "Low" ? [139, 140, 18] : [140, 141, 18]
+            let preferredItags: [Int] = AudioSettingsManager.shared.audioQuality == "Low" ? [139, 140, 18] : [141, 140, 18]
             var matchedURL: URL?
             for itag in preferredItags {
                 if let match = formats.first(where: { ($0["itag"] as? Int) == itag }),
@@ -306,8 +355,80 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
     private func failDownload(songId: String) {
         DispatchQueue.main.async {
             self.activeDownloadSongIds.remove(songId)
+            self.requestedFormats.removeValue(forKey: songId)
             NotificationCenter.default.post(name: .downloadFailed, object: songId)
         }
+    }
+
+    // MARK: - Native Audio Transcoding (FLAC / WAV / ALAC) & Custom Folder Export
+    private func transcodeAudio(from sourceURL: URL, to destinationURL: URL, format: DownloadAudioFormat) throws {
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            try FileManager.default.removeItem(at: destinationURL)
+        }
+        let inputFile = try AVAudioFile(forReading: sourceURL)
+        let processingFormat = inputFile.processingFormat
+        let sampleRate = processingFormat.sampleRate
+        let channels = processingFormat.channelCount
+
+        let outputSettings: [String: Any]
+        switch format {
+        case .flac:
+            outputSettings = [
+                AVFormatIDKey: kAudioFormatFLAC,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: channels
+            ]
+        case .wav:
+            outputSettings = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: channels,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+        case .alac:
+            outputSettings = [
+                AVFormatIDKey: kAudioFormatAppleLossless,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: channels,
+                AVEncoderBitDepthHintKey: 16
+            ]
+        case .m4a:
+            try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
+            return
+        }
+
+        let outputFile = try AVAudioFile(forWriting: destinationURL, settings: outputSettings, commonFormat: processingFormat.commonFormat, interleaved: processingFormat.isInterleaved)
+        let bufferCapacity: AVAudioFrameCount = 32768
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: processingFormat, frameCapacity: bufferCapacity) else {
+            throw NSError(domain: "FreqaDownload", code: -1, userInfo: nil)
+        }
+
+        while inputFile.framePosition < inputFile.length {
+            try inputFile.read(into: buffer)
+            if buffer.frameLength == 0 { break }
+            try outputFile.write(from: buffer)
+        }
+    }
+
+    private func sanitizedFilename(for song: Song, ext: String) -> String {
+        let raw = "\(song.artist) - \(song.title)"
+        let invalid = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+        let clean = raw.components(separatedBy: invalid).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = clean.isEmpty ? song.id : String(clean.prefix(80))
+        return "\(base).\(ext)"
+    }
+
+    private func exportToCustomFolderIfConfigured(fileURL: URL, song: Song, format: DownloadAudioFormat) {
+        guard let folderURL = AudioSettingsManager.shared.resolveCustomDownloadFolderURL() else { return }
+        let accessed = folderURL.startAccessingSecurityScopedResource()
+        defer { if accessed { folderURL.stopAccessingSecurityScopedResource() } }
+        let targetName = sanitizedFilename(for: song, ext: format.fileExtension)
+        let targetURL = folderURL.appendingPathComponent(targetName)
+        try? FileManager.default.removeItem(at: targetURL)
+        try? FileManager.default.copyItem(at: fileURL, to: targetURL)
     }
 
     // MARK: - URLSessionDownloadDelegate
@@ -325,41 +446,66 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         guard var song = activeDownloads[downloadTask] else { return }
         activeDownloads[downloadTask] = nil
-        activeDownloadSongIds.remove(song.id)
+        let targetFormat = requestedFormats.removeValue(forKey: song.id) ?? .m4a
 
-        let fileName = "\(song.id).m4a"
-        let destinationURL = getDocumentsDirectory().appendingPathComponent(fileName)
-
+        // Move temp file immediately before URLSession deletes `location` upon return
+        let tempRawURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(song.id)_raw.m4a")
         do {
-            if FileManager.default.fileExists(atPath: destinationURL.path) {
-                try FileManager.default.removeItem(at: destinationURL)
+            if FileManager.default.fileExists(atPath: tempRawURL.path) {
+                try FileManager.default.removeItem(at: tempRawURL)
             }
-            try FileManager.default.moveItem(at: location, to: destinationURL)
-
-            song.isDownloaded = true
-            song.localFilePath = fileName
-            song.addedAt = Date()
-
-            var currentSongs = getDownloadedSongs()
-            currentSongs.removeAll { $0.id == song.id }
-            currentSongs.insert(song, at: 0)
-            saveRegistry(currentSongs)
-
-            // Automatically save album artwork & synced lyrics to device for offline use
-            cacheOfflineMetadata(for: song)
-
-            onDownloadComplete?(song)
-            NotificationCenter.default.post(name: .downloadCompleted, object: song)
+            try FileManager.default.moveItem(at: location, to: tempRawURL)
         } catch {
-            NotificationCenter.default.post(name: .downloadFailed, object: song.id)
+            failDownload(songId: song.id)
+            return
+        }
+
+        let ext = targetFormat.fileExtension
+        let finalFileName = targetFormat == .alac ? "\(song.id)_alac.m4a" : "\(song.id).\(ext)"
+        let destinationURL = getDocumentsDirectory().appendingPathComponent(finalFileName)
+
+        transcodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            do {
+                if FileManager.default.fileExists(atPath: destinationURL.path) {
+                    try FileManager.default.removeItem(at: destinationURL)
+                }
+                if targetFormat == .m4a {
+                    try FileManager.default.moveItem(at: tempRawURL, to: destinationURL)
+                } else {
+                    try self.transcodeAudio(from: tempRawURL, to: destinationURL, format: targetFormat)
+                    try? FileManager.default.removeItem(at: tempRawURL)
+                }
+
+                // Export clean named copy to user's chosen Files folder if configured
+                self.exportToCustomFolderIfConfigured(fileURL: destinationURL, song: song, format: targetFormat)
+
+                DispatchQueue.main.async {
+                    self.activeDownloadSongIds.remove(song.id)
+                    song.isDownloaded = true
+                    song.localFilePath = finalFileName
+                    song.addedAt = Date()
+
+                    var currentSongs = self.getDownloadedSongs()
+                    currentSongs.removeAll { $0.id == song.id }
+                    currentSongs.insert(song, at: 0)
+                    self.saveRegistry(currentSongs)
+
+                    self.cacheOfflineMetadata(for: song)
+                    self.onDownloadComplete?(song)
+                    NotificationCenter.default.post(name: .downloadCompleted, object: song)
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: tempRawURL)
+                self.failDownload(songId: song.id)
+            }
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard error != nil, let song = activeDownloads[task] else { return }
         activeDownloads[task] = nil
-        activeDownloadSongIds.remove(song.id)
-        NotificationCenter.default.post(name: .downloadFailed, object: song.id)
+        failDownload(songId: song.id)
     }
 
     func deleteDownload(for song: Song) {

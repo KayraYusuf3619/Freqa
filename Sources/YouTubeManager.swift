@@ -6,6 +6,22 @@ class YouTubeManager {
     private let origin = "https://music.youtube.com"
     private let syncQueue = DispatchQueue(label: "com.freqa.yt.sync")
 
+    /// Dedicated cookieless ephemeral session so Freqa searches NEVER appear in the user's personal YouTube history.
+    private lazy var anonymousSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
+    private func addAnonymousHeaders(to request: inout URLRequest) {
+        request.httpShouldHandleCookies = false
+        request.setValue(origin, forHTTPHeaderField: "Origin")
+        request.setValue("\(origin)/", forHTTPHeaderField: "Referer")
+        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+    }
+
     private var webMusicContext: [String: Any] {
         return [
             "context": [
@@ -53,29 +69,14 @@ class YouTubeManager {
         return nil
     }
 
-    // MARK: - Search Music & Playlists
+    // MARK: - Search Music & Playlists (100% Anonymous + Songs Filter)
+    /// YouTube Music official "Songs" filter params so title-only queries return songs directly without needing artist name.
+    private let songsSearchParams = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+
     func searchMusic(query: String, completion: @escaping ([Song]) -> Void) {
-        guard let url = URL(string: "\(origin)/youtubei/v1/search") else {
-            DispatchQueue.main.async { completion([]) }
-            return
+        searchAll(query: query) { songs, _ in
+            completion(songs)
         }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        addAuthHeaders(to: &request)
-
-        var payload = webMusicContext
-        payload["query"] = query
-        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-
-        URLSession.shared.dataTask(with: request) { data, _, _ in
-            guard let data = data, let json = try? JSONSerialization.jsonObject(with: data) else {
-                DispatchQueue.main.async { completion([]) }
-                return
-            }
-            let songs = self.parseSongs(from: json)
-            DispatchQueue.main.async { completion(songs) }
-        }.resume()
     }
 
     func searchAll(query: String, completion: @escaping ([Song], [Playlist]) -> Void) {
@@ -83,24 +84,63 @@ class YouTubeManager {
             DispatchQueue.main.async { completion([], []) }
             return
         }
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        addAuthHeaders(to: &request)
 
-        var payload = webMusicContext
-        payload["query"] = query
-        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        let group = DispatchGroup()
+        var filteredSongs: [Song] = []
+        var generalSongs: [Song] = []
+        var playlists: [Playlist] = []
 
-        URLSession.shared.dataTask(with: request) { data, _, _ in
-            guard let data = data, let json = try? JSONSerialization.jsonObject(with: data) else {
-                DispatchQueue.main.async { completion([], []) }
-                return
-            }
-            let songs = self.parseSongs(from: json)
-            let playlists = self.parsePlaylists(from: json)
-            DispatchQueue.main.async { completion(songs, playlists) }
+        // 1. Dedicated Songs-filtered anonymous search (finds tracks by song title alone!)
+        group.enter()
+        var songReq = URLRequest(url: url)
+        songReq.httpMethod = "POST"
+        songReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        addAnonymousHeaders(to: &songReq)
+        var songPayload = webMusicContext
+        songPayload["query"] = query
+        songPayload["params"] = songsSearchParams
+        songReq.httpBody = try? JSONSerialization.data(withJSONObject: songPayload)
+
+        anonymousSession.dataTask(with: songReq) { data, _, _ in
+            defer { group.leave() }
+            guard let data = data, let json = try? JSONSerialization.jsonObject(with: data) else { return }
+            let parsed = self.parseSongs(from: json)
+            self.syncQueue.sync { filteredSongs = parsed }
         }.resume()
+
+        // 2. General anonymous search (returns Top Result + Videos + Playlists)
+        group.enter()
+        var genReq = URLRequest(url: url)
+        genReq.httpMethod = "POST"
+        genReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        addAnonymousHeaders(to: &genReq)
+        var genPayload = webMusicContext
+        genPayload["query"] = query
+        genReq.httpBody = try? JSONSerialization.data(withJSONObject: genPayload)
+
+        anonymousSession.dataTask(with: genReq) { data, _, _ in
+            defer { group.leave() }
+            guard let data = data, let json = try? JSONSerialization.jsonObject(with: data) else { return }
+            let s = self.parseSongs(from: json)
+            let p = self.parsePlaylists(from: json)
+            self.syncQueue.sync {
+                generalSongs = s
+                playlists = p
+            }
+        }.resume()
+
+        group.notify(queue: .main) {
+            // Merge deduplicated songs: Songs-filtered results first, followed by any extra general matches
+            var merged: [Song] = []
+            var seen = Set<String>()
+            for s in filteredSongs + generalSongs {
+                if !seen.contains(s.id) {
+                    seen.insert(s.id)
+                    merged.append(s)
+                }
+            }
+            completion(merged, playlists)
+        }
     }
 
     // MARK: - Related Songs / Song Radio / Autoplay
@@ -259,13 +299,13 @@ class YouTubeManager {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        addAuthHeaders(to: &request)
+        addAnonymousHeaders(to: &request)
 
         var payload = webMusicContext
         payload["query"] = "Top Hits & Popular Playlists"
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        URLSession.shared.dataTask(with: request) { data, _, _ in
+        anonymousSession.dataTask(with: request) { data, _, _ in
             guard let data = data, let json = try? JSONSerialization.jsonObject(with: data) else {
                 DispatchQueue.main.async { completion([]) }
                 return
@@ -280,28 +320,87 @@ class YouTubeManager {
             DispatchQueue.main.async { completion(localPl.songs) }
             return
         }
-        guard let url = URL(string: "\(origin)/youtubei/v1/browse") else {
-            DispatchQueue.main.async { completion([]) }
+        let formattedId = (browseId.hasPrefix("VL") || browseId.hasPrefix("MP") || browseId.hasPrefix("FE")) ? browseId : "VL\(browseId)"
+        fetchPlaylistPage(browseId: formattedId, continuation: nil, accumulated: [], seenIds: Set<String>(), pageCount: 0, completion: completion)
+    }
+
+    private func fetchPlaylistPage(browseId: String, continuation: String?, accumulated: [Song], seenIds: Set<String>, pageCount: Int, completion: @escaping ([Song]) -> Void) {
+        guard pageCount < 25 else {
+            DispatchQueue.main.async { completion(accumulated) }
             return
         }
+        var urlStr = "\(origin)/youtubei/v1/browse"
+        if let cont = continuation, let enc = cont.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            urlStr += "?ctoken=\(enc)&continuation=\(enc)&type=next"
+        }
+        guard let url = URL(string: urlStr) else {
+            DispatchQueue.main.async { completion(accumulated) }
+            return
+        }
+
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         addAuthHeaders(to: &request)
 
         var payload = webMusicContext
-        let formattedId = (browseId.hasPrefix("VL") || browseId.hasPrefix("MP") || browseId.hasPrefix("FE")) ? browseId : "VL\(browseId)"
-        payload["browseId"] = formattedId
+        if let cont = continuation {
+            payload["continuation"] = cont
+        } else {
+            payload["browseId"] = browseId
+        }
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         URLSession.shared.dataTask(with: request) { data, _, _ in
             guard let data = data, let json = try? JSONSerialization.jsonObject(with: data) else {
-                DispatchQueue.main.async { completion([]) }
+                DispatchQueue.main.async { completion(accumulated) }
                 return
             }
-            let songs = self.parseSongs(from: json)
-            DispatchQueue.main.async { completion(songs) }
+
+            let pageSongs = self.parseSongs(from: json)
+            var nextAccumulated = accumulated
+            var nextSeen = seenIds
+            for s in pageSongs {
+                if !nextSeen.contains(s.id) {
+                    nextSeen.insert(s.id)
+                    nextAccumulated.append(s)
+                }
+            }
+
+            if let nextToken = self.findContinuationToken(in: json), nextToken != continuation {
+                self.fetchPlaylistPage(
+                    browseId: browseId,
+                    continuation: nextToken,
+                    accumulated: nextAccumulated,
+                    seenIds: nextSeen,
+                    pageCount: pageCount + 1,
+                    completion: completion
+                )
+            } else {
+                DispatchQueue.main.async { completion(nextAccumulated) }
+            }
         }.resume()
+    }
+
+    private func findContinuationToken(in node: Any) -> String? {
+        if let dict = node as? [String: Any] {
+            if let nextData = dict["nextContinuationData"] as? [String: Any],
+               let token = nextData["continuation"] as? String, !token.isEmpty {
+                return token
+            }
+            if let cmd = dict["continuationCommand"] as? [String: Any],
+               let token = cmd["token"] as? String, !token.isEmpty {
+                return token
+            }
+            for val in dict.values {
+                if let found = findContinuationToken(in: val) { return found }
+            }
+        } else if let arr = node as? [Any] {
+            for item in arr {
+                if let found = findContinuationToken(in: item) { return found }
+            }
+        }
+        return nil
     }
 
     // MARK: - Multi-Provider Word-Synced Lyrics Engine
@@ -379,11 +478,57 @@ class YouTubeManager {
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private func estimatedTrackDurationSeconds(for song: Song) -> Double? {
+        if HiddenPlayerManager.shared.currentSong?.id == song.id, HiddenPlayerManager.shared.duration > 15 {
+            return HiddenPlayerManager.shared.duration
+        }
+        if let durStr = song.duration {
+            let parts = durStr.split(separator: ":").compactMap { Double($0) }
+            if parts.count == 2 { return parts[0] * 60.0 + parts[1] }
+            if parts.count == 3 { return parts[0] * 3600.0 + parts[1] * 60.0 + parts[2] }
+        }
+        return nil
+    }
+
     private func fetchFromLRCLIB(song: Song, fuzzyOnly: Bool, completion: @escaping ([LyricLine]) -> Void) {
         let titleClean = cleanQueryText(song.title)
         let artistClean = cleanQueryText(song.artist)
-        let query = (fuzzyOnly || artistClean.lowercased().contains("unknown") || artistClean == "Local File") ? titleClean : "\(titleClean) \(artistClean)"
+        let targetDuration = estimatedTrackDurationSeconds(for: song)
 
+        // Step 1: Try LRCLIB exact-duration /api/get when we know artist & track duration
+        if !fuzzyOnly,
+           !artistClean.isEmpty,
+           !artistClean.lowercased().contains("unknown"),
+           artistClean != "Local File",
+           let dur = targetDuration, dur > 15,
+           let encTrack = titleClean.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let encArtist = artistClean.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let exactURL = URL(string: "https://lrclib.net/api/get?track_name=\(encTrack)&artist_name=\(encArtist)&duration=\(Int(round(dur)))") {
+            var exactReq = URLRequest(url: exactURL)
+            exactReq.timeoutInterval = 5.0
+            exactReq.setValue("Freqa-iOS/3.1", forHTTPHeaderField: "User-Agent")
+
+            URLSession.shared.dataTask(with: exactReq) { data, response, _ in
+                if let http = response as? HTTPURLResponse, http.statusCode == 200,
+                   let data = data,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let syncedText = json["syncedLyrics"] as? String, !syncedText.isEmpty {
+                    let parsed = self.parseLRCWithWordSync(syncedText)
+                    if !parsed.isEmpty {
+                        DispatchQueue.main.async { completion(parsed) }
+                        return
+                    }
+                }
+                self.searchLRCLIBScored(song: song, titleClean: titleClean, artistClean: artistClean, targetDuration: targetDuration, fuzzyOnly: fuzzyOnly, completion: completion)
+            }.resume()
+            return
+        }
+
+        searchLRCLIBScored(song: song, titleClean: titleClean, artistClean: artistClean, targetDuration: targetDuration, fuzzyOnly: fuzzyOnly, completion: completion)
+    }
+
+    private func searchLRCLIBScored(song: Song, titleClean: String, artistClean: String, targetDuration: Double?, fuzzyOnly: Bool, completion: @escaping ([LyricLine]) -> Void) {
+        let query = (fuzzyOnly || artistClean.lowercased().contains("unknown") || artistClean == "Local File") ? titleClean : "\(titleClean) \(artistClean)"
         guard let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
               let url = URL(string: "https://lrclib.net/api/search?q=\(encoded)") else {
             DispatchQueue.main.async { completion([LyricLine(timeInSeconds: 0, text: "Invalid query.")]) }
@@ -391,7 +536,8 @@ class YouTubeManager {
         }
 
         var request = URLRequest(url: url)
-        request.setValue("Freqa-iOS/2.2", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 6.0
+        request.setValue("Freqa-iOS/3.1", forHTTPHeaderField: "User-Agent")
 
         URLSession.shared.dataTask(with: request) { data, _, _ in
             guard let data = data,
@@ -401,12 +547,31 @@ class YouTubeManager {
                 return
             }
 
-            if let syncedMatch = results.first(where: { ($0["syncedLyrics"] as? String)?.isEmpty == false }),
-               let syncedText = syncedMatch["syncedLyrics"] as? String {
-                let parsed = self.parseLRCWithWordSync(syncedText)
-                if !parsed.isEmpty {
-                    DispatchQueue.main.async { completion(parsed) }
-                    return
+            // Score synced candidates by closest duration match + title/artist match
+            let syncedCandidates = results.filter { ($0["syncedLyrics"] as? String)?.isEmpty == false }
+            if !syncedCandidates.isEmpty {
+                let lowerTitle = titleClean.lowercased()
+                let lowerArtist = artistClean.lowercased()
+                let best = syncedCandidates.min { a, b in
+                    func score(_ item: [String: Any]) -> Double {
+                        var penalty = 0.0
+                        if let target = targetDuration, let candDur = item["duration"] as? Double, candDur > 10 {
+                            penalty += abs(candDur - target) * 4.0
+                        }
+                        let t = (item["trackName"] as? String ?? "").lowercased()
+                        let ar = (item["artistName"] as? String ?? "").lowercased()
+                        if t != lowerTitle && !t.contains(lowerTitle) { penalty += 15.0 }
+                        if !lowerArtist.isEmpty && !ar.contains(lowerArtist) && !lowerArtist.contains(ar) { penalty += 12.0 }
+                        return penalty
+                    }
+                    return score(a) < score(b)
+                }
+                if let syncedText = best?["syncedLyrics"] as? String {
+                    let parsed = self.parseLRCWithWordSync(syncedText)
+                    if !parsed.isEmpty {
+                        DispatchQueue.main.async { completion(parsed) }
+                        return
+                    }
                 }
             }
 
@@ -494,15 +659,25 @@ class YouTubeManager {
     func parseLRCWithWordSync(_ lrcString: String) -> [LyricLine] {
         var rawLines: [(time: Double, text: String, inlineWords: [LyricWord])] = []
         let lines = lrcString.components(separatedBy: "\n")
+        var lrcOffsetSeconds: Double = 0.0
 
         for line in lines {
-            guard line.hasPrefix("["), let bracketEnd = line.firstIndex(of: "]") else { continue }
-            let timeStr = String(line[line.index(after: line.startIndex)..<bracketEnd])
-            var lyricText = String(line[line.index(after: bracketEnd)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedLine.lowercased().hasPrefix("[offset:"), let endIdx = trimmedLine.firstIndex(of: "]") {
+                let startIdx = trimmedLine.index(trimmedLine.startIndex, offsetBy: 8)
+                let valStr = String(trimmedLine[startIdx..<endIdx]).trimmingCharacters(in: .whitespaces)
+                if let ms = Double(valStr) {
+                    lrcOffsetSeconds = ms / 1000.0
+                }
+                continue
+            }
+            guard trimmedLine.hasPrefix("["), let bracketEnd = trimmedLine.firstIndex(of: "]") else { continue }
+            let timeStr = String(trimmedLine[trimmedLine.index(after: trimmedLine.startIndex)..<bracketEnd])
+            var lyricText = String(trimmedLine[trimmedLine.index(after: bracketEnd)...]).trimmingCharacters(in: .whitespacesAndNewlines)
 
             let parts = timeStr.split(separator: ":")
             guard parts.count == 2, let mins = Double(parts[0]), let secs = Double(parts[1]) else { continue }
-            let lineStart = (mins * 60.0) + secs
+            let lineStart = max(0.0, (mins * 60.0) + secs - lrcOffsetSeconds)
 
             var inlineWords: [LyricWord] = []
             if lyricText.contains("<") && lyricText.contains(">") {

@@ -26,6 +26,40 @@ struct EQPreset: Equatable {
     ]
 }
 
+enum DownloadAudioFormat: String, CaseIterable {
+    case m4a = "M4A"
+    case flac = "FLAC"
+    case wav = "WAV"
+    case alac = "ALAC"
+
+    var fileExtension: String {
+        switch self {
+        case .m4a: return "m4a"
+        case .flac: return "flac"
+        case .wav: return "wav"
+        case .alac: return "m4a"
+        }
+    }
+
+    var displayTitle: String {
+        switch self {
+        case .m4a: return "M4A (AAC — Fast & Compact)"
+        case .flac: return "FLAC (Lossless)"
+        case .wav: return "WAV (Uncompressed PCM)"
+        case .alac: return "ALAC (Apple Lossless)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .m4a: return "M4A (AAC)"
+        case .flac: return "FLAC"
+        case .wav: return "WAV"
+        case .alac: return "ALAC"
+        }
+    }
+}
+
 enum SleepTimerOption {
     case off
     case minutes(Int)
@@ -61,6 +95,9 @@ final class AudioSettingsManager {
         static let eqBands = "AT_EQBands"
         static let appearanceStyle = "AT_AppearanceStyle"
         static let monoAudio = "AT_MonoAudio"
+        static let downloadFormatPref = "Freqa_DownloadFormatPref"
+        static let downloadFolderBookmark = "Freqa_DownloadFolderBookmark"
+        static let downloadFolderName = "Freqa_DownloadFolderName"
     }
 
     var crossfadeSeconds: Double {
@@ -217,6 +254,59 @@ final class AudioSettingsManager {
                 }
             }
         }
+    }
+
+
+    // MARK: - Download Format & Custom Folder
+    /// "Always Ask", "M4A", "FLAC", "WAV", or "ALAC"
+    var downloadFormatPreference: String {
+        get { defaults.string(forKey: Keys.downloadFormatPref) ?? "Always Ask" }
+        set {
+            defaults.set(newValue, forKey: Keys.downloadFormatPref)
+            NotificationCenter.default.post(name: .audioSettingsChanged, object: nil)
+        }
+    }
+
+    var defaultDownloadFormat: DownloadAudioFormat? {
+        return DownloadAudioFormat(rawValue: downloadFormatPreference)
+    }
+
+    var customDownloadFolderName: String? {
+        get { defaults.string(forKey: Keys.downloadFolderName) }
+        set {
+            if let v = newValue, !v.isEmpty {
+                defaults.set(v, forKey: Keys.downloadFolderName)
+            } else {
+                defaults.removeObject(forKey: Keys.downloadFolderName)
+            }
+            NotificationCenter.default.post(name: .audioSettingsChanged, object: nil)
+        }
+    }
+
+    func setCustomDownloadFolder(url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        if let bookmark = try? url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) {
+            defaults.set(bookmark, forKey: Keys.downloadFolderBookmark)
+            customDownloadFolderName = url.lastPathComponent.isEmpty ? "Custom Folder" : url.lastPathComponent
+        }
+    }
+
+    func clearCustomDownloadFolder() {
+        defaults.removeObject(forKey: Keys.downloadFolderBookmark)
+        customDownloadFolderName = nil
+    }
+
+    func resolveCustomDownloadFolderURL() -> URL? {
+        guard let data = defaults.data(forKey: Keys.downloadFolderBookmark) else { return nil }
+        var isStale = false
+        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) else {
+            return nil
+        }
+        if isStale {
+            setCustomDownloadFolder(url: url)
+        }
+        return url
     }
 
     // MARK: - Equalizer
