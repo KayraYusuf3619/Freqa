@@ -83,9 +83,24 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
     private func loadCoverBackground() {
         guard let song = song else { return }
         ImageLoader.shared.fetchImage(song: song, size: 600) { [weak self] img in
-            self?.coverArtwork = img
-            UIView.transition(with: self?.backgroundImageView ?? UIView(), duration: 0.45, options: .transitionCrossDissolve) {
-                self?.backgroundImageView.image = img
+            guard let self = self else { return }
+            self.coverArtwork = img
+            UIView.transition(with: self.backgroundImageView, duration: 0.45, options: .transitionCrossDissolve) {
+                self.backgroundImageView.image = img
+            }
+            ArtworkPaletteCache.shared.extract(from: img, cacheKey: song.id) { [weak self] palette in
+                guard let self = self else { return }
+                let newColors = [
+                    palette.vibrant.withAlphaComponent(0.75).cgColor,
+                    palette.primary.withAlphaComponent(0.60).cgColor,
+                    palette.deep.withAlphaComponent(0.92).cgColor
+                ]
+                let anim = CABasicAnimation(keyPath: "colors")
+                anim.fromValue = self.ambientGlowLayer.colors
+                anim.toValue = newColors
+                anim.duration = 0.6
+                self.ambientGlowLayer.add(anim, forKey: "lyricsPaletteShift")
+                self.ambientGlowLayer.colors = newColors
             }
         }
     }
@@ -698,16 +713,19 @@ class LyricsSearchViewController: UIViewController, UITableViewDelegate, UITable
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Lyrics Providers"
-        view.backgroundColor = .systemGroupedBackground
+        view.backgroundColor = FreqaTheme.canvas
         navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .close, target: self, action: #selector(closeSheet))
 
         searchBar.placeholder = "Search song & artist across providers..."
+        searchBar.searchBarStyle = .minimal
+        searchBar.tintColor = FreqaTheme.accent
         searchBar.text = "\(song?.title ?? "") \(song?.artist ?? "")".trimmingCharacters(in: .whitespaces)
         searchBar.delegate = self
         searchBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(searchBar)
 
         tableView.translatesAutoresizingMaskIntoConstraints = false
+        tableView.backgroundColor = FreqaTheme.canvas
         tableView.delegate = self
         tableView.dataSource = self
         view.addSubview(tableView)

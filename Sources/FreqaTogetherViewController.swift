@@ -9,11 +9,13 @@ class FreqaTogetherViewController: UIViewController, UITableViewDelegate, UITabl
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Freqa Together"
-        view.backgroundColor = .systemGroupedBackground
+        view.backgroundColor = FreqaTheme.canvas
 
         navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .close, target: self, action: #selector(closeTapped))
 
         tableView.translatesAutoresizingMaskIntoConstraints = false
+        tableView.backgroundColor = FreqaTheme.canvas
+        tableView.separatorColor = FreqaTheme.separator
         tableView.delegate = self
         tableView.dataSource = self
         view.addSubview(tableView)
@@ -183,11 +185,14 @@ class FreqaTogetherViewController: UIViewController, UITableViewDelegate, UITabl
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let mgr = FreqaTogetherManager.shared
         let cell = tableView.dequeueReusableCell(withIdentifier: "TogetherCell") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "TogetherCell")
+        cell.backgroundColor = FreqaTheme.surface
         cell.accessoryView = nil
         cell.accessoryType = .none
         cell.selectionStyle = .default
-        cell.textLabel?.textColor = .label
-        cell.detailTextLabel?.textColor = .secondaryLabel
+        cell.textLabel?.font = FreqaType.rowTitle(15)
+        cell.textLabel?.textColor = FreqaTheme.textPrimary
+        cell.detailTextLabel?.font = FreqaType.subtitle(12.5)
+        cell.detailTextLabel?.textColor = FreqaTheme.textSecondary
 
         if mgr.isActive {
             if indexPath.section == 0 {

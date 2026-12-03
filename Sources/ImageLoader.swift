@@ -120,7 +120,10 @@ final class ImageLoader {
                 let image = self.squareCroppedImage(rawImage, from: url)
                 self.cache.setObject(image, forKey: cacheKey, cost: data.count)
                 DispatchQueue.main.async {
-                    imageView?.image = image
+                    guard let iv = imageView else { return }
+                    UIView.transition(with: iv, duration: 0.18, options: [.transitionCrossDissolve, .allowUserInteraction]) {
+                        iv.image = image
+                    }
                 }
             } else if let fb = fallbackURL, fb != url, let iv = imageView {
                 self.loadURL(fb, fallbackURL: nil, into: iv, placeholder: placeholder)
@@ -187,22 +190,4 @@ final class ImageLoader {
     func clearCache() {
         cache.removeAllObjects()
     }
-}
-
-extension UIColor {
-    convenience init(hex: String) {
-        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        var int: UInt64 = 0
-        Scanner(string: cleaned).scanHexInt64(&int)
-        let r, g, b: UInt64
-        switch cleaned.count {
-        case 6:
-            (r, g, b) = ((int >> 16) & 0xFF, (int >> 8) & 0xFF, int & 0xFF)
-        default:
-            (r, g, b) = (29, 185, 84)
-        }
-        self.init(red: CGFloat(r) / 255.0, green: CGFloat(g) / 255.0, blue: CGFloat(b) / 255.0, alpha: 1.0)
-    }
-
-    static let spotifyGreen = UIColor(hex: "1DB954")
 }

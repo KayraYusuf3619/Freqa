@@ -4,10 +4,13 @@ import PhotosUI
 
 class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewDataSource, UISearchResultsUpdating, UIDocumentPickerDelegate, PHPickerViewControllerDelegate {
     let searchController = UISearchController(searchResultsController: nil)
-    let segmentedControl = UISegmentedControl(items: ["Liked", "Playlists", "Downloads", "Local", "Artists"])
+    private let filterPillBar = FreqaPillBar(items: ["Liked", "Playlists", "Downloads", "Local", "Artists"], horizontalInset: 16)
+    private var selectedSegmentIndex: Int = 0
+    private let sortBarButton = UIButton(type: .system)
+    private let countMetaLabel = UILabel()
     let tableView = UITableView(frame: .zero, style: .plain)
 
-    // Active Downloads Pause / Stop Bar (shown on Downloads tab when downloads are active or paused)
+    // Active Downloads Pause / Stop Bar
     private let downloadStatusBar = UIView()
     private let downloadStatusLabel = UILabel()
     private let downloadPauseButton = UIButton(type: .system)
@@ -24,7 +27,7 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Your Library"
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = FreqaTheme.canvas
         navigationController?.navigationBar.prefersLargeTitles = true
 
         setupNavButtons()
@@ -53,22 +56,30 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     }
 
     private func setupNavButtons() {
-        let createBtn = UIBarButtonItem(barButtonSystemItem: .add, target: self, action: #selector(addButtonTapped))
-        createBtn.tintColor = .spotifyGreen
-        let sortBtn = UIBarButtonItem(image: UIImage(systemName: "arrow.up.arrow.down"), style: .plain, target: self, action: #selector(sortButtonTapped))
-        navigationItem.rightBarButtonItems = [createBtn, sortBtn]
+        let createBtn = UIBarButtonItem(
+            image: UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .bold)),
+            style: .plain,
+            target: self,
+            action: #selector(addButtonTapped)
+        )
+        createBtn.tintColor = FreqaTheme.textPrimary
+        navigationItem.rightBarButtonItem = createBtn
 
         let isLoggedIn = UserDefaults.standard.string(forKey: "YTCookies") != nil
-        navigationItem.leftBarButtonItem = UIBarButtonItem(title: isLoggedIn ? "YT ✓" : "Sign In", style: .plain, target: self, action: #selector(openLogin))
+        let ytBtn = UIBarButtonItem(title: isLoggedIn ? "YT Synced" : "Sign In", style: .plain, target: self, action: #selector(openLogin))
+        ytBtn.tintColor = isLoggedIn ? FreqaTheme.accent : FreqaTheme.textSecondary
+        navigationItem.leftBarButtonItem = ytBtn
     }
 
     @objc private func addButtonTapped() {
+        FreqaHaptics.light()
         let sheet = UIAlertController(title: "Add to Library", message: nil, preferredStyle: .actionSheet)
         sheet.addAction(UIAlertAction(title: "Create New Playlist", style: .default) { [weak self] _ in
             guard let self = self else { return }
             SongContextMenu.presentCreatePlaylistAlert(from: self) { _ in
-                self.segmentedControl.selectedSegmentIndex = 1
-                self.tableView.reloadData()
+                self.selectedSegmentIndex = 1
+                self.filterPillBar.select(index: 1, animated: true, notify: false)
+                self.reloadTableAndEmptyState()
             }
         })
         sheet.addAction(UIAlertAction(title: "Import Local Audio Files (MP3/M4A/WAV/FLAC)", style: .default) { [weak self] _ in
@@ -76,25 +87,41 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         })
         sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         if let pop = sheet.popoverPresentationController {
-            pop.barButtonItem = navigationItem.rightBarButtonItems?.first
+            pop.barButtonItem = navigationItem.rightBarButtonItem
         }
         present(sheet, animated: true)
     }
 
     @objc private func sortButtonTapped() {
+        FreqaHaptics.light()
         let sheet = UIAlertController(title: "Sort By", message: nil, preferredStyle: .actionSheet)
         for opt in LibrarySortOption.allCases {
             let prefix = opt == sortOption ? "✓ " : ""
             sheet.addAction(UIAlertAction(title: "\(prefix)\(opt.title)", style: .default) { [weak self] _ in
                 self?.sortOption = opt
-                self?.tableView.reloadData()
+                self?.updateSortBarLabel()
+                self?.reloadTableAndEmptyState()
             })
         }
         sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         if let pop = sheet.popoverPresentationController {
-            pop.barButtonItem = navigationItem.rightBarButtonItems?.last
+            pop.sourceView = sortBarButton
+            pop.sourceRect = sortBarButton.bounds
         }
         present(sheet, animated: true)
+    }
+
+    private func updateSortBarLabel() {
+        let shortTitle: String
+        switch sortOption {
+        case .recent: shortTitle = "Recently added"
+        case .titleAZ: shortTitle = "Title (A–Z)"
+        case .artistAZ: shortTitle = "Artist (A–Z)"
+        case .albumAZ: shortTitle = "Album (A–Z)"
+        }
+        let cfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .bold)
+        sortBarButton.setImage(UIImage(systemName: "arrow.up.arrow.down", withConfiguration: cfg), for: .normal)
+        sortBarButton.setTitle("  \(shortTitle)", for: .normal)
     }
 
     private func presentAudioDocumentPicker() {
@@ -113,8 +140,9 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
             }
         }
         if importedCount > 0 {
-            segmentedControl.selectedSegmentIndex = 3
-            tableView.reloadData()
+            selectedSegmentIndex = 3
+            filterPillBar.select(index: 3, animated: true, notify: false)
+            reloadTableAndEmptyState()
             SongContextMenu.showToast("Imported \(importedCount) local track(s)", in: self)
         }
     }
@@ -172,7 +200,8 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
 
     private func setupSearch() {
         searchController.searchResultsUpdater = self
-        searchController.searchBar.placeholder = "Filter your library..."
+        searchController.searchBar.placeholder = "Filter your library"
+        searchController.searchBar.tintColor = FreqaTheme.accent
         searchController.obscuresBackgroundDuringPresentation = false
         navigationItem.searchController = searchController
         navigationItem.hidesSearchBarWhenScrolling = false
@@ -180,33 +209,59 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
 
     func updateSearchResults(for searchController: UISearchController) {
         filterText = searchController.searchBar.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        tableView.reloadData()
+        reloadTableAndEmptyState()
     }
 
     private func setupUI() {
-        segmentedControl.translatesAutoresizingMaskIntoConstraints = false
-        segmentedControl.selectedSegmentIndex = 0
-        segmentedControl.addTarget(self, action: #selector(segmentChanged), for: .valueChanged)
-        view.addSubview(segmentedControl)
+        filterPillBar.translatesAutoresizingMaskIntoConstraints = false
+        filterPillBar.onSelectionChanged = { [weak self] idx in
+            guard let self = self else { return }
+            self.selectedSegmentIndex = idx
+            if idx == 1 && self.ytPlaylists.isEmpty {
+                self.loadPlaylists()
+            }
+            self.reloadTableAndEmptyState()
+        }
+        view.addSubview(filterPillBar)
+
+        // Spotify-style Sort & Count Sub-header Strip
+        let utilityStrip = UIView()
+        utilityStrip.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(utilityStrip)
+
+        sortBarButton.translatesAutoresizingMaskIntoConstraints = false
+        sortBarButton.tintColor = FreqaTheme.textPrimary
+        sortBarButton.setTitleColor(FreqaTheme.textPrimary, for: .normal)
+        sortBarButton.titleLabel?.font = FreqaType.caption(12.5)
+        sortBarButton.addTarget(self, action: #selector(sortButtonTapped), for: .touchUpInside)
+        updateSortBarLabel()
+        utilityStrip.addSubview(sortBarButton)
+
+        countMetaLabel.translatesAutoresizingMaskIntoConstraints = false
+        countMetaLabel.font = FreqaType.caption(12)
+        countMetaLabel.textColor = FreqaTheme.textSecondary
+        utilityStrip.addSubview(countMetaLabel)
 
         // Active Downloads Control Bar
         downloadStatusBar.translatesAutoresizingMaskIntoConstraints = false
-        downloadStatusBar.backgroundColor = .secondarySystemFill
+        downloadStatusBar.backgroundColor = FreqaTheme.surfaceElevated
         downloadStatusBar.layer.cornerRadius = 12
         downloadStatusBar.layer.cornerCurve = .continuous
+        downloadStatusBar.layer.borderWidth = 0.5
+        downloadStatusBar.layer.borderColor = FreqaTheme.hairline.cgColor
         downloadStatusBar.clipsToBounds = true
         view.addSubview(downloadStatusBar)
 
         downloadStatusLabel.font = .systemFont(ofSize: 13, weight: .semibold)
-        downloadStatusLabel.textColor = .label
+        downloadStatusLabel.textColor = FreqaTheme.textPrimary
 
         downloadPauseButton.setTitle("Pause", for: .normal)
-        downloadPauseButton.tintColor = .spotifyGreen
+        downloadPauseButton.tintColor = FreqaTheme.accent
         downloadPauseButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
         downloadPauseButton.addTarget(self, action: #selector(togglePauseDownloads), for: .touchUpInside)
 
         downloadStopButton.setTitle("Stop", for: .normal)
-        downloadStopButton.tintColor = .systemRed
+        downloadStopButton.tintColor = FreqaTheme.danger
         downloadStopButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
         downloadStopButton.addTarget(self, action: #selector(stopAllDownloadsTapped), for: .touchUpInside)
 
@@ -222,28 +277,41 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         tableView.dataSource = self
         tableView.register(SongRowCell.self, forCellReuseIdentifier: SongRowCell.reuseId)
         tableView.register(PlaylistRowCell.self, forCellReuseIdentifier: PlaylistRowCell.reuseId)
-        tableView.rowHeight = 66
-        tableView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 90, right: 0)
+        tableView.register(ArtistLibraryRowCell.self, forCellReuseIdentifier: ArtistLibraryRowCell.reuseId)
+        tableView.rowHeight = 68
+        FreqaTheme.configureTableView(tableView, bottomInset: 112)
         view.addSubview(tableView)
 
         downloadBarHeightConstraint = downloadStatusBar.heightAnchor.constraint(equalToConstant: 0)
 
         let safeArea = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            segmentedControl.topAnchor.constraint(equalTo: safeArea.topAnchor, constant: 6),
-            segmentedControl.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            segmentedControl.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            filterPillBar.topAnchor.constraint(equalTo: safeArea.topAnchor, constant: 6),
+            filterPillBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            filterPillBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            filterPillBar.heightAnchor.constraint(equalToConstant: 38),
 
-            downloadStatusBar.topAnchor.constraint(equalTo: segmentedControl.bottomAnchor, constant: 8),
-            downloadStatusBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            downloadStatusBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            utilityStrip.topAnchor.constraint(equalTo: filterPillBar.bottomAnchor, constant: 6),
+            utilityStrip.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            utilityStrip.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            utilityStrip.heightAnchor.constraint(equalToConstant: 26),
+
+            sortBarButton.leadingAnchor.constraint(equalTo: utilityStrip.leadingAnchor),
+            sortBarButton.centerYAnchor.constraint(equalTo: utilityStrip.centerYAnchor),
+
+            countMetaLabel.trailingAnchor.constraint(equalTo: utilityStrip.trailingAnchor),
+            countMetaLabel.centerYAnchor.constraint(equalTo: utilityStrip.centerYAnchor),
+
+            downloadStatusBar.topAnchor.constraint(equalTo: utilityStrip.bottomAnchor, constant: 6),
+            downloadStatusBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            downloadStatusBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
             downloadBarHeightConstraint,
 
             dlBarStack.leadingAnchor.constraint(equalTo: downloadStatusBar.leadingAnchor, constant: 14),
             dlBarStack.trailingAnchor.constraint(equalTo: downloadStatusBar.trailingAnchor, constant: -14),
             dlBarStack.centerYAnchor.constraint(equalTo: downloadStatusBar.centerYAnchor),
 
-            tableView.topAnchor.constraint(equalTo: downloadStatusBar.bottomAnchor, constant: 6),
+            tableView.topAnchor.constraint(equalTo: downloadStatusBar.bottomAnchor, constant: 4),
             tableView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
@@ -254,16 +322,17 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         let active = DownloadManager.shared.activeAndQueuedCount
         let paused = DownloadManager.shared.isDownloadQueuePaused
         let shouldShow = active > 0
-        downloadBarHeightConstraint.constant = shouldShow ? 42 : 0
+        downloadBarHeightConstraint.constant = shouldShow ? 44 : 0
         downloadStatusBar.isHidden = !shouldShow
         if shouldShow {
-            downloadStatusLabel.text = paused ? "Downloads Paused (\(active) left)" : "Downloading \(active) song(s)..."
+            downloadStatusLabel.text = paused ? "Downloads Paused (\(active) left)" : "Downloading \(active) track(s)..."
             downloadPauseButton.setTitle(paused ? "Resume" : "Pause", for: .normal)
         }
         UIView.animate(withDuration: 0.22) { self.view.layoutIfNeeded() }
     }
 
     @objc private func togglePauseDownloads() {
+        FreqaHaptics.light()
         if DownloadManager.shared.isDownloadQueuePaused {
             DownloadManager.shared.resumeDownloads()
         } else {
@@ -273,30 +342,56 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     }
 
     @objc private func stopAllDownloadsTapped() {
+        FreqaHaptics.medium()
         DownloadManager.shared.cancelAllDownloads()
         updateDownloadStatusBar()
         SongContextMenu.showToast("All downloads stopped", in: self)
-    }
-
-    @objc private func segmentChanged() {
-        if segmentedControl.selectedSegmentIndex == 1 && ytPlaylists.isEmpty {
-            loadPlaylists()
-        }
-        tableView.reloadData()
     }
 
     @objc private func reloadAllData() {
         downloadedSongs = DownloadManager.shared.getDownloadedSongs()
         setupNavButtons()
         updateDownloadStatusBar()
+        reloadTableAndEmptyState()
+    }
+
+    private func reloadTableAndEmptyState() {
+        let count: Int
+        let emptySpec: (String, String, String)?
+        switch selectedSegmentIndex {
+        case 0:
+            count = filteredLikedSongs().count
+            emptySpec = count == 0 ? ("heart", "No Liked Songs Yet", "Tap the heart icon on any song to build your favorites.") : nil
+        case 1:
+            count = filteredPlaylists().count
+            emptySpec = count == 0 ? ("music.note.list", "No Playlists Yet", "Tap '+' above to create a playlist or 'Sign In' to sync YouTube Music.") : nil
+        case 2:
+            count = filteredDownloads().count
+            emptySpec = count == 0 ? ("arrow.down.circle", "No Offline Downloads", "Download tracks or playlists to listen completely offline.") : nil
+        case 3:
+            count = filteredLocalFiles().count
+            emptySpec = count == 0 ? ("folder.badge.plus", "No Local Audio Files", "Tap '+' above to import MP3, M4A, WAV, or FLAC files.") : nil
+        default:
+            count = filteredArtists().count
+            emptySpec = count == 0 ? ("person.crop.circle", "No Followed Artists", "Open any artist page and tap Follow to keep them here.") : nil
+        }
+
+        let unit = selectedSegmentIndex == 1 ? "playlists" : (selectedSegmentIndex == 4 ? "artists" : "tracks")
+        countMetaLabel.text = "\(count) \(unit)"
+
+        if let spec = emptySpec {
+            tableView.backgroundView = FreqaEmptyStateView(icon: spec.0, title: spec.1, subtitle: spec.2)
+        } else {
+            tableView.backgroundView = nil
+        }
         tableView.reloadData()
     }
 
     private func loadPlaylists() {
         YouTubeManager.shared.fetchUserPlaylists { [weak self] fetched in
             self?.ytPlaylists = fetched
-            if self?.segmentedControl.selectedSegmentIndex == 1 {
-                self?.tableView.reloadData()
+            if self?.selectedSegmentIndex == 1 {
+                self?.reloadTableAndEmptyState()
             }
         }
     }
@@ -340,38 +435,30 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
 
     // MARK: - UITableViewDataSource
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        switch segmentedControl.selectedSegmentIndex {
-        case 0: return max(1, filteredLikedSongs().count)
-        case 1: return max(1, filteredPlaylists().count)
-        case 2: return max(1, filteredDownloads().count)
-        case 3: return max(1, filteredLocalFiles().count)
-        default: return max(1, filteredArtists().count)
+        switch selectedSegmentIndex {
+        case 0: return filteredLikedSongs().count
+        case 1: return filteredPlaylists().count
+        case 2: return filteredDownloads().count
+        case 3: return filteredLocalFiles().count
+        default: return filteredArtists().count
         }
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let currentId = HiddenPlayerManager.shared.currentSong?.id
 
-        switch segmentedControl.selectedSegmentIndex {
+        switch selectedSegmentIndex {
         case 0:
-            let items = filteredLikedSongs()
-            if !items.isEmpty {
-                let song = items[indexPath.row]
-                let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
-                cell.configure(with: song, isNowPlaying: song.id == currentId) { [weak self] in
-                    guard let self = self else { return }
-                    SongContextMenu.presentSongOptions(for: song, from: self)
-                }
-                return cell
+            let song = filteredLikedSongs()[indexPath.row]
+            let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
+            cell.configure(with: song, isNowPlaying: song.id == currentId) { [weak self] in
+                guard let self = self else { return }
+                SongContextMenu.presentSongOptions(for: song, from: self)
             }
-            return makeEmptyCell(title: "No Liked Songs yet", subtitle: "Tap the heart icon on any song to save it here.", icon: "heart")
+            return cell
 
         case 1:
-            let items = filteredPlaylists()
-            if items.isEmpty {
-                return makeEmptyCell(title: "No playlists yet", subtitle: "Tap '+' to create a playlist or 'Sign In' to sync YouTube.", icon: "music.note.list")
-            }
-            let pl = items[indexPath.row]
+            let pl = filteredPlaylists()[indexPath.row]
             let cell = tableView.dequeueReusableCell(withIdentifier: PlaylistRowCell.reuseId, for: indexPath) as! PlaylistRowCell
             cell.configure(with: pl) { [weak self] in
                 self?.presentPlaylistCoverOptions(for: pl)
@@ -379,74 +466,42 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
             return cell
 
         case 2:
-            let items = filteredDownloads()
-            if !items.isEmpty {
-                let song = items[indexPath.row]
-                let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
-                cell.configure(with: song, isNowPlaying: song.id == currentId) { [weak self] in
-                    guard let self = self else { return }
-                    SongContextMenu.presentSongOptions(for: song, from: self)
-                }
-                return cell
+            let song = filteredDownloads()[indexPath.row]
+            let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
+            cell.configure(with: song, isNowPlaying: song.id == currentId) { [weak self] in
+                guard let self = self else { return }
+                SongContextMenu.presentSongOptions(for: song, from: self)
             }
-            return makeEmptyCell(title: "No offline downloads yet", subtitle: "Tap Download in the player to listen without internet.", icon: "arrow.down.circle")
+            return cell
 
         case 3:
-            let items = filteredLocalFiles()
-            if !items.isEmpty {
-                let song = items[indexPath.row]
-                let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
-                cell.configure(with: song, isNowPlaying: song.id == currentId) { [weak self] in
-                    guard let self = self else { return }
-                    SongContextMenu.presentSongOptions(for: song, from: self)
-                }
-                return cell
+            let song = filteredLocalFiles()[indexPath.row]
+            let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
+            cell.configure(with: song, isNowPlaying: song.id == currentId) { [weak self] in
+                guard let self = self else { return }
+                SongContextMenu.presentSongOptions(for: song, from: self)
             }
-            return makeEmptyCell(title: "No Local Audio Files", subtitle: "Tap '+' above to import MP3, M4A, WAV, or FLAC files.", icon: "folder.badge.plus")
+            return cell
 
         default:
-            let items = filteredArtists()
-            if items.isEmpty {
-                return makeEmptyCell(title: "No Followed Artists yet", subtitle: "Open any artist from a song's menu and tap Follow.", icon: "person.crop.circle")
-            }
-            let cell = tableView.dequeueReusableCell(withIdentifier: "ArtistRowCell") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "ArtistRowCell")
-            cell.textLabel?.text = items[indexPath.row]
-            cell.textLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-            cell.detailTextLabel?.text = "Followed Artist"
-            cell.detailTextLabel?.textColor = .secondaryLabel
-            cell.imageView?.image = UIImage(systemName: "person.crop.circle.fill")
-            cell.imageView?.tintColor = .spotifyGreen
-            cell.accessoryType = .disclosureIndicator
+            let artistName = filteredArtists()[indexPath.row]
+            let cell = tableView.dequeueReusableCell(withIdentifier: ArtistLibraryRowCell.reuseId, for: indexPath) as! ArtistLibraryRowCell
+            cell.configure(artistName: artistName)
             return cell
         }
     }
 
-    private func makeEmptyCell(title: String, subtitle: String, icon: String) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: "EmptyLibCell") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "EmptyLibCell")
-        cell.textLabel?.text = title
-        cell.textLabel?.textColor = .secondaryLabel
-        cell.detailTextLabel?.text = subtitle
-        cell.detailTextLabel?.textColor = .tertiaryLabel
-        cell.imageView?.image = UIImage(systemName: icon)
-        cell.imageView?.tintColor = .secondaryLabel
-        cell.selectionStyle = .none
-        cell.accessoryType = .none
-        return cell
-    }
-
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        switch segmentedControl.selectedSegmentIndex {
+        FreqaHaptics.light()
+        switch selectedSegmentIndex {
         case 0:
             let items = filteredLikedSongs()
             guard indexPath.row < items.count else { return }
             HiddenPlayerManager.shared.play(song: items[indexPath.row], inQueue: items, contextName: "Liked Songs")
         case 1:
             let items = filteredPlaylists()
-            if items.isEmpty {
-                SongContextMenu.presentCreatePlaylistAlert(from: self)
-                return
-            }
+            guard indexPath.row < items.count else { return }
             let detailVC = PlaylistDetailViewController()
             detailVC.playlist = items[indexPath.row]
             navigationController?.pushViewController(detailVC, animated: true)
@@ -456,10 +511,7 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
             HiddenPlayerManager.shared.play(song: items[indexPath.row], inQueue: items, contextName: "Offline Downloads")
         case 3:
             let items = filteredLocalFiles()
-            if items.isEmpty {
-                presentAudioDocumentPicker()
-                return
-            }
+            guard indexPath.row < items.count else { return }
             HiddenPlayerManager.shared.play(song: items[indexPath.row], inQueue: items, contextName: "Local Files")
         default:
             let items = filteredArtists()
@@ -471,7 +523,7 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
 
     func tableView(_ tableView: UITableView, commit editingStyle: UITableViewCell.EditingStyle, forRowAt indexPath: IndexPath) {
         guard editingStyle == .delete else { return }
-        switch segmentedControl.selectedSegmentIndex {
+        switch selectedSegmentIndex {
         case 0:
             let items = filteredLikedSongs()
             if indexPath.row < items.count { LibraryStore.shared.toggleLike(items[indexPath.row]) }
@@ -496,10 +548,70 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     }
 }
 
+// MARK: - Editorial Artist Row for Library
+
+private class ArtistLibraryRowCell: UITableViewCell {
+    static let reuseId = "ArtistLibraryRowCell"
+    private let avatarView = UIImageView()
+    private let nameLabel = UILabel()
+    private let subLabel = UILabel()
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+        selectionStyle = .none
+        accessoryType = .disclosureIndicator
+
+        avatarView.translatesAutoresizingMaskIntoConstraints = false
+        avatarView.backgroundColor = FreqaTheme.surfaceElevated
+        avatarView.layer.cornerRadius = 25
+        avatarView.layer.borderWidth = 0.5
+        avatarView.layer.borderColor = FreqaTheme.hairline.cgColor
+        avatarView.clipsToBounds = true
+        avatarView.contentMode = .center
+        avatarView.tintColor = FreqaTheme.accent
+        avatarView.image = UIImage(systemName: "person.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold))
+        contentView.addSubview(avatarView)
+
+        nameLabel.font = FreqaType.rowTitle(15.5)
+        nameLabel.textColor = FreqaTheme.textPrimary
+
+        subLabel.font = FreqaType.subtitle(12.5)
+        subLabel.textColor = FreqaTheme.textSecondary
+        subLabel.text = "Artist"
+
+        let stack = UIStackView(arrangedSubviews: [nameLabel, subLabel])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .vertical
+        stack.spacing = 3
+        contentView.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            avatarView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
+            avatarView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            avatarView.widthAnchor.constraint(equalToConstant: 50),
+            avatarView.heightAnchor.constraint(equalToConstant: 50),
+
+            stack.leadingAnchor.constraint(equalTo: avatarView.trailingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
+            stack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func configure(artistName: String) {
+        nameLabel.text = artistName
+    }
+}
+
 // MARK: - Playlist Row Cell with YouTube Music / Custom Cover Artwork
+
 class PlaylistRowCell: UITableViewCell {
     static let reuseId = "PlaylistRowCell"
 
+    private let highlightBackdrop = UIView()
     private let coverView = UIImageView()
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
@@ -508,23 +620,29 @@ class PlaylistRowCell: UITableViewCell {
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
+        selectionStyle = .none
         accessoryType = .disclosureIndicator
 
+        highlightBackdrop.translatesAutoresizingMaskIntoConstraints = false
+        highlightBackdrop.backgroundColor = FreqaTheme.surfaceHighlight
+        highlightBackdrop.layer.cornerRadius = 10
+        highlightBackdrop.layer.cornerCurve = .continuous
+        highlightBackdrop.alpha = 0
+        contentView.addSubview(highlightBackdrop)
+
         coverView.translatesAutoresizingMaskIntoConstraints = false
-        coverView.contentMode = .scaleAspectFill
-        coverView.layer.cornerRadius = 10
-        coverView.layer.cornerCurve = .continuous
-        coverView.clipsToBounds = true
-        coverView.backgroundColor = .secondarySystemFill
-        coverView.tintColor = .spotifyGreen
+        FreqaTheme.styleArtworkImageView(coverView, radius: FreqaTheme.tileRadius)
+        coverView.tintColor = FreqaTheme.accent
         contentView.addSubview(coverView)
 
-        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-        titleLabel.textColor = .label
+        titleLabel.font = FreqaType.rowTitle(15.5)
+        titleLabel.textColor = FreqaTheme.textPrimary
         titleLabel.numberOfLines = 1
 
-        subtitleLabel.font = .systemFont(ofSize: 12, weight: .regular)
-        subtitleLabel.textColor = .secondaryLabel
+        subtitleLabel.font = FreqaType.subtitle(12.5)
+        subtitleLabel.textColor = FreqaTheme.textSecondary
         subtitleLabel.numberOfLines = 1
 
         let textStack = UIStackView(arrangedSubviews: [titleLabel, subtitleLabel])
@@ -534,16 +652,21 @@ class PlaylistRowCell: UITableViewCell {
         contentView.addSubview(textStack)
 
         editCoverButton.translatesAutoresizingMaskIntoConstraints = false
-        editCoverButton.setImage(UIImage(systemName: "photo.badge.plus"), for: .normal)
-        editCoverButton.tintColor = .secondaryLabel
+        editCoverButton.setImage(UIImage(systemName: "photo.badge.plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)), for: .normal)
+        editCoverButton.tintColor = FreqaTheme.textSecondary
         editCoverButton.addTarget(self, action: #selector(editCoverTapped), for: .touchUpInside)
         contentView.addSubview(editCoverButton)
 
         NSLayoutConstraint.activate([
-            coverView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
+            highlightBackdrop.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 2),
+            highlightBackdrop.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -2),
+            highlightBackdrop.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 8),
+            highlightBackdrop.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
+
+            coverView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
             coverView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-            coverView.widthAnchor.constraint(equalToConstant: 52),
-            coverView.heightAnchor.constraint(equalToConstant: 52),
+            coverView.widthAnchor.constraint(equalToConstant: 54),
+            coverView.heightAnchor.constraint(equalToConstant: 54),
 
             textStack.leadingAnchor.constraint(equalTo: coverView.trailingAnchor, constant: 12),
             textStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
@@ -558,17 +681,27 @@ class PlaylistRowCell: UITableViewCell {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    override func setHighlighted(_ highlighted: Bool, animated: Bool) {
+        super.setHighlighted(highlighted, animated: animated)
+        FreqaSpring.snappy {
+            self.highlightBackdrop.alpha = highlighted ? 0.85 : 0
+            self.contentView.transform = highlighted ? CGAffineTransform(scaleX: 0.98, y: 0.98) : .identity
+        }
+    }
+
     override func prepareForReuse() {
         super.prepareForReuse()
         ImageLoader.shared.cancelLoad(for: coverView)
         coverView.image = nil
+        highlightBackdrop.alpha = 0
+        contentView.transform = .identity
         onEditCover = nil
     }
 
     func configure(with playlist: Playlist, onEditCover: @escaping () -> Void) {
         self.onEditCover = onEditCover
         titleLabel.text = playlist.title
-        subtitleLabel.text = playlist.isLocal ? "Custom • \(playlist.songs.count) songs" : playlist.subtitle
+        subtitleLabel.text = playlist.isLocal ? "Playlist • \(playlist.songs.count) tracks" : playlist.subtitle
 
         if let customImg = LibraryStore.shared.customCoverImage(forPlaylistId: playlist.id) {
             coverView.image = customImg
@@ -591,7 +724,8 @@ class PlaylistRowCell: UITableViewCell {
     }
 }
 
-// MARK: - Playlist Detail (Cover Photo Editor + Sort + Shuffle + One-Tap Download / Stop)
+// MARK: - Editorial Spotify-Style Playlist Detail Hero Screen
+
 class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITableViewDataSource, PHPickerViewControllerDelegate {
     var playlist: Playlist?
     private var originalSongs: [Song] = []
@@ -599,15 +733,18 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
     private var sortOption: LibrarySortOption = .recent
     let tableView = UITableView()
 
+    private let heroWashLayer = CAGradientLayer()
     private let headerCoverImageView = UIImageView()
     private let headerTitleLabel = UILabel()
     private let headerCountLabel = UILabel()
     private let downloadButton = UIButton(type: .system)
+    private let playFabButton = UIButton(type: .system)
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = playlist?.title ?? "Playlist"
-        view.backgroundColor = .systemBackground
+        title = ""
+        view.backgroundColor = FreqaTheme.canvas
+        navigationItem.largeTitleDisplayMode = .never
 
         setupNavActions()
         setupTableAndHeader()
@@ -626,9 +763,6 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
     private func setupNavActions() {
         var items: [UIBarButtonItem] = []
         let sortBtn = UIBarButtonItem(image: UIImage(systemName: "arrow.up.arrow.down"), style: .plain, target: self, action: #selector(sortPlaylistTapped))
-        let downloadAllBtn = UIBarButtonItem(image: UIImage(systemName: "arrow.down.circle"), style: .plain, target: self, action: #selector(downloadAllTapped))
-        downloadAllBtn.tintColor = .spotifyGreen
-        items.append(downloadAllBtn)
         items.append(sortBtn)
 
         if playlist?.isLocal == true {
@@ -639,6 +773,7 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
     }
 
     @objc private func sortPlaylistTapped() {
+        FreqaHaptics.light()
         let sheet = UIAlertController(title: "Sort Playlist", message: nil, preferredStyle: .actionSheet)
         for opt in LibrarySortOption.allCases {
             let prefix = opt == sortOption ? "✓ " : ""
@@ -650,117 +785,141 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
         }
         sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         if let pop = sheet.popoverPresentationController {
-            pop.barButtonItem = navigationItem.rightBarButtonItems?[1]
+            pop.barButtonItem = navigationItem.rightBarButtonItems?.first
         }
         present(sheet, animated: true)
     }
 
     private func applySort() {
         songs = LibraryStore.shared.sortSongs(originalSongs, by: sortOption)
-        headerCountLabel.text = "\(songs.count) songs"
+        let source = playlist?.isLocal == true ? "Custom Playlist" : "YouTube Music"
+        headerCountLabel.text = "\(source) • \(songs.count) tracks"
         refreshHeaderCover()
         tableView.reloadData()
     }
 
     private func setupTableAndHeader() {
-        let header = UIView(frame: CGRect(x: 0, y: 0, width: view.bounds.width, height: 172))
+        let header = UIView(frame: CGRect(x: 0, y: 0, width: view.bounds.width, height: 368))
+        header.backgroundColor = .clear
+
+        heroWashLayer.frame = header.bounds
+        heroWashLayer.colors = [
+            ArtworkPalette.fallback.vibrant.withAlphaComponent(0.82).cgColor,
+            ArtworkPalette.fallback.deep.withAlphaComponent(0.45).cgColor,
+            FreqaTheme.canvas.cgColor
+        ]
+        heroWashLayer.locations = [0.0, 0.58, 1.0]
+        header.layer.insertSublayer(heroWashLayer, at: 0)
+
+        let coverShadow = UIView()
+        coverShadow.translatesAutoresizingMaskIntoConstraints = false
+        coverShadow.layer.shadowColor = UIColor.black.cgColor
+        coverShadow.layer.shadowOpacity = 0.50
+        coverShadow.layer.shadowOffset = CGSize(width: 0, height: 14)
+        coverShadow.layer.shadowRadius = 24
+        header.addSubview(coverShadow)
 
         headerCoverImageView.translatesAutoresizingMaskIntoConstraints = false
-        headerCoverImageView.contentMode = .scaleAspectFill
-        headerCoverImageView.layer.cornerRadius = 14
-        headerCoverImageView.layer.cornerCurve = .continuous
-        headerCoverImageView.clipsToBounds = true
-        headerCoverImageView.backgroundColor = .secondarySystemFill
+        FreqaTheme.styleArtworkImageView(headerCoverImageView, radius: 10)
         headerCoverImageView.isUserInteractionEnabled = true
         headerCoverImageView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(changePlaylistCoverTapped)))
-        header.addSubview(headerCoverImageView)
+        coverShadow.addSubview(headerCoverImageView)
 
         let camBadge = UIImageView(image: UIImage(systemName: "camera.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .bold)))
         camBadge.translatesAutoresizingMaskIntoConstraints = false
         camBadge.tintColor = .white
         camBadge.backgroundColor = UIColor.black.withAlphaComponent(0.65)
         camBadge.contentMode = .center
-        camBadge.layer.cornerRadius = 12
+        camBadge.layer.cornerRadius = 13
         camBadge.clipsToBounds = true
         headerCoverImageView.addSubview(camBadge)
 
         headerTitleLabel.translatesAutoresizingMaskIntoConstraints = false
         headerTitleLabel.text = playlist?.title ?? "Playlist"
-        headerTitleLabel.font = .systemFont(ofSize: 19, weight: .heavy)
+        headerTitleLabel.font = FreqaType.display(24)
+        headerTitleLabel.textColor = FreqaTheme.textPrimary
         headerTitleLabel.numberOfLines = 2
+        header.addSubview(headerTitleLabel)
 
         headerCountLabel.translatesAutoresizingMaskIntoConstraints = false
-        headerCountLabel.text = "Loading songs..."
-        headerCountLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        headerCountLabel.textColor = .secondaryLabel
+        headerCountLabel.text = "Loading tracks..."
+        headerCountLabel.font = FreqaType.subtitle(13)
+        headerCountLabel.textColor = FreqaTheme.textSecondary
+        header.addSubview(headerCountLabel)
 
-        let editCoverHint = UIButton(type: .system)
-        editCoverHint.setTitle("Change Cover", for: .normal)
-        editCoverHint.tintColor = .spotifyGreen
-        editCoverHint.titleLabel?.font = .systemFont(ofSize: 12, weight: .bold)
-        editCoverHint.contentHorizontalAlignment = .leading
-        editCoverHint.addTarget(self, action: #selector(changePlaylistCoverTapped), for: .touchUpInside)
+        // Spotify-style Action Row: Left utility icons (Download, Edit Cover) + Right Shuffle & Play FAB
+        downloadButton.translatesAutoresizingMaskIntoConstraints = false
+        downloadButton.addTarget(self, action: #selector(downloadAllTapped), for: .touchUpInside)
+        header.addSubview(downloadButton)
 
-        let metaStack = UIStackView(arrangedSubviews: [headerTitleLabel, headerCountLabel, editCoverHint])
-        metaStack.translatesAutoresizingMaskIntoConstraints = false
-        metaStack.axis = .vertical
-        metaStack.spacing = 4
-        header.addSubview(metaStack)
-
-        let playBtn = UIButton(type: .system)
-        playBtn.setTitle("  Play", for: .normal)
-        playBtn.setImage(UIImage(systemName: "play.fill"), for: .normal)
-        playBtn.backgroundColor = .spotifyGreen
-        playBtn.tintColor = .black
-        playBtn.setTitleColor(.black, for: .normal)
-        playBtn.titleLabel?.font = .systemFont(ofSize: 14, weight: .bold)
-        playBtn.layer.cornerRadius = 20
-        playBtn.addTarget(self, action: #selector(playAllTapped), for: .touchUpInside)
+        let coverBtn = UIButton(type: .system)
+        coverBtn.translatesAutoresizingMaskIntoConstraints = false
+        coverBtn.setImage(UIImage(systemName: "photo.badge.plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)), for: .normal)
+        coverBtn.tintColor = FreqaTheme.textSecondary
+        coverBtn.addTarget(self, action: #selector(changePlaylistCoverTapped), for: .touchUpInside)
+        header.addSubview(coverBtn)
 
         let shuffleBtn = UIButton(type: .system)
-        shuffleBtn.setTitle("  Shuffle", for: .normal)
-        shuffleBtn.setImage(UIImage(systemName: "shuffle"), for: .normal)
-        shuffleBtn.backgroundColor = .secondarySystemFill
-        shuffleBtn.tintColor = .label
-        shuffleBtn.titleLabel?.font = .systemFont(ofSize: 14, weight: .bold)
-        shuffleBtn.layer.cornerRadius = 20
+        shuffleBtn.translatesAutoresizingMaskIntoConstraints = false
+        shuffleBtn.setImage(UIImage(systemName: "shuffle", withConfiguration: UIImage.SymbolConfiguration(pointSize: 19, weight: .semibold)), for: .normal)
+        shuffleBtn.tintColor = FreqaTheme.textSecondary
         shuffleBtn.addTarget(self, action: #selector(shuffleAllTapped), for: .touchUpInside)
+        header.addSubview(shuffleBtn)
 
-        downloadButton.setTitle("  Download", for: .normal)
-        downloadButton.setImage(UIImage(systemName: "arrow.down.circle.fill"), for: .normal)
-        downloadButton.backgroundColor = .secondarySystemFill
-        downloadButton.tintColor = .spotifyGreen
-        downloadButton.setTitleColor(.label, for: .normal)
-        downloadButton.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .bold)
-        downloadButton.layer.cornerRadius = 20
-        downloadButton.addTarget(self, action: #selector(downloadAllTapped), for: .touchUpInside)
-
-        let stack = UIStackView(arrangedSubviews: [playBtn, shuffleBtn, downloadButton])
-        stack.axis = .horizontal
-        stack.distribution = .fillEqually
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        header.addSubview(stack)
+        playFabButton.translatesAutoresizingMaskIntoConstraints = false
+        playFabButton.setImage(UIImage(systemName: "play.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 21, weight: .bold)), for: .normal)
+        playFabButton.backgroundColor = FreqaTheme.accent
+        playFabButton.tintColor = .black
+        playFabButton.layer.cornerRadius = 26
+        playFabButton.layer.shadowColor = FreqaTheme.accent.cgColor
+        playFabButton.layer.shadowOpacity = 0.34
+        playFabButton.layer.shadowOffset = CGSize(width: 0, height: 6)
+        playFabButton.layer.shadowRadius = 12
+        playFabButton.addTarget(self, action: #selector(playAllTapped), for: .touchUpInside)
+        header.addSubview(playFabButton)
 
         NSLayoutConstraint.activate([
-            headerCoverImageView.topAnchor.constraint(equalTo: header.topAnchor, constant: 12),
-            headerCoverImageView.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
-            headerCoverImageView.widthAnchor.constraint(equalToConstant: 86),
-            headerCoverImageView.heightAnchor.constraint(equalToConstant: 86),
+            coverShadow.topAnchor.constraint(equalTo: header.topAnchor, constant: 12),
+            coverShadow.centerXAnchor.constraint(equalTo: header.centerXAnchor),
+            coverShadow.widthAnchor.constraint(equalToConstant: 196),
+            coverShadow.heightAnchor.constraint(equalToConstant: 196),
 
-            camBadge.trailingAnchor.constraint(equalTo: headerCoverImageView.trailingAnchor, constant: -5),
-            camBadge.bottomAnchor.constraint(equalTo: headerCoverImageView.bottomAnchor, constant: -5),
-            camBadge.widthAnchor.constraint(equalToConstant: 24),
-            camBadge.heightAnchor.constraint(equalToConstant: 24),
+            headerCoverImageView.topAnchor.constraint(equalTo: coverShadow.topAnchor),
+            headerCoverImageView.bottomAnchor.constraint(equalTo: coverShadow.bottomAnchor),
+            headerCoverImageView.leadingAnchor.constraint(equalTo: coverShadow.leadingAnchor),
+            headerCoverImageView.trailingAnchor.constraint(equalTo: coverShadow.trailingAnchor),
 
-            metaStack.leadingAnchor.constraint(equalTo: headerCoverImageView.trailingAnchor, constant: 14),
-            metaStack.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
-            metaStack.centerYAnchor.constraint(equalTo: headerCoverImageView.centerYAnchor),
+            camBadge.trailingAnchor.constraint(equalTo: headerCoverImageView.trailingAnchor, constant: -8),
+            camBadge.bottomAnchor.constraint(equalTo: headerCoverImageView.bottomAnchor, constant: -8),
+            camBadge.widthAnchor.constraint(equalToConstant: 26),
+            camBadge.heightAnchor.constraint(equalToConstant: 26),
 
-            stack.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
-            stack.topAnchor.constraint(equalTo: headerCoverImageView.bottomAnchor, constant: 16),
-            stack.heightAnchor.constraint(equalToConstant: 42)
+            headerTitleLabel.topAnchor.constraint(equalTo: coverShadow.bottomAnchor, constant: 18),
+            headerTitleLabel.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
+            headerTitleLabel.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
+
+            headerCountLabel.topAnchor.constraint(equalTo: headerTitleLabel.bottomAnchor, constant: 4),
+            headerCountLabel.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
+            headerCountLabel.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
+
+            downloadButton.topAnchor.constraint(equalTo: headerCountLabel.bottomAnchor, constant: 16),
+            downloadButton.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
+            downloadButton.heightAnchor.constraint(equalToConstant: 36),
+
+            coverBtn.centerYAnchor.constraint(equalTo: downloadButton.centerYAnchor),
+            coverBtn.leadingAnchor.constraint(equalTo: downloadButton.trailingAnchor, constant: 14),
+            coverBtn.widthAnchor.constraint(equalToConstant: 36),
+            coverBtn.heightAnchor.constraint(equalToConstant: 36),
+
+            playFabButton.centerYAnchor.constraint(equalTo: downloadButton.centerYAnchor),
+            playFabButton.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
+            playFabButton.widthAnchor.constraint(equalToConstant: 52),
+            playFabButton.heightAnchor.constraint(equalToConstant: 52),
+
+            shuffleBtn.centerYAnchor.constraint(equalTo: playFabButton.centerYAnchor),
+            shuffleBtn.trailingAnchor.constraint(equalTo: playFabButton.leadingAnchor, constant: -14),
+            shuffleBtn.widthAnchor.constraint(equalToConstant: 38),
+            shuffleBtn.heightAnchor.constraint(equalToConstant: 38)
         ])
 
         refreshHeaderCover()
@@ -773,21 +932,43 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
         tableView.register(SongRowCell.self, forCellReuseIdentifier: SongRowCell.reuseId)
         tableView.rowHeight = 64
         tableView.tableHeaderView = header
-        tableView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 90, right: 0)
+        FreqaTheme.configureTableView(tableView, bottomInset: 112)
         view.addSubview(tableView)
+    }
+
+    private func applyHeroPalette(from image: UIImage?, key: String?) {
+        ArtworkPaletteCache.shared.extract(from: image, cacheKey: key) { [weak self] palette in
+            guard let self = self else { return }
+            self.heroWashLayer.colors = [
+                palette.vibrant.withAlphaComponent(0.85).cgColor,
+                palette.deep.withAlphaComponent(0.50).cgColor,
+                FreqaTheme.canvas.cgColor
+            ]
+        }
     }
 
     private func refreshHeaderCover() {
         guard let pl = playlist else { return }
         if let custom = LibraryStore.shared.customCoverImage(forPlaylistId: pl.id) {
             headerCoverImageView.image = custom
+            applyHeroPalette(from: custom, key: nil)
         } else if let urlStr = pl.coverUrl, !urlStr.isEmpty {
-            ImageLoader.shared.load(urlString: urlStr, size: 300, into: headerCoverImageView, placeholder: UIImage(systemName: "music.note.list"))
+            ImageLoader.shared.fetchImage(urlString: urlStr, size: 400) { [weak self] img in
+                self?.headerCoverImageView.image = img ?? UIImage(systemName: "music.note.list")
+                self?.applyHeroPalette(from: img, key: "pl_\(pl.id)")
+            }
         } else if let first = songs.first {
-            ImageLoader.shared.load(song: first, size: 300, into: headerCoverImageView, placeholder: UIImage(systemName: "music.note.list"))
+            ImageLoader.shared.fetchImage(song: first, size: 400) { [weak self] img in
+                self?.headerCoverImageView.image = img ?? UIImage(systemName: "music.note.list")
+                self?.applyHeroPalette(from: img, key: first.id)
+            }
         } else {
             headerCoverImageView.image = UIImage(systemName: "music.note.list")
         }
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        title = scrollView.contentOffset.y > 220 ? (playlist?.title ?? "Playlist") : ""
     }
 
     @objc private func changePlaylistCoverTapped() {
@@ -829,15 +1010,16 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
     @objc private func updateDownloadButtonState() {
         let active = DownloadManager.shared.activeAndQueuedCount
         let paused = DownloadManager.shared.isDownloadQueuePaused
+        let cfg = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+        downloadButton.titleLabel?.font = FreqaType.caption(12.5)
         if active > 0 {
-            let label = paused ? " Paused (\(active))" : " Stop (\(active))"
-            downloadButton.setTitle(label, for: .normal)
-            downloadButton.setImage(UIImage(systemName: paused ? "play.circle.fill" : "stop.circle.fill"), for: .normal)
-            downloadButton.tintColor = paused ? .systemOrange : .systemRed
+            downloadButton.setTitle(paused ? " Paused (\(active))" : " Stop (\(active))", for: .normal)
+            downloadButton.setImage(UIImage(systemName: paused ? "play.circle.fill" : "stop.circle.fill", withConfiguration: cfg), for: .normal)
+            downloadButton.tintColor = paused ? FreqaTheme.warning : FreqaTheme.danger
         } else {
-            downloadButton.setTitle("  Download", for: .normal)
-            downloadButton.setImage(UIImage(systemName: "arrow.down.circle.fill"), for: .normal)
-            downloadButton.tintColor = .spotifyGreen
+            downloadButton.setTitle(" Download", for: .normal)
+            downloadButton.setImage(UIImage(systemName: "arrow.down.circle", withConfiguration: cfg), for: .normal)
+            downloadButton.tintColor = FreqaTheme.textSecondary
         }
     }
 
@@ -865,11 +1047,15 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
 
     @objc private func playAllTapped() {
         guard let first = songs.first else { return }
+        FreqaHaptics.medium()
+        playFabButton.transform = CGAffineTransform(scaleX: 0.90, y: 0.90)
+        FreqaSpring.bouncy { self.playFabButton.transform = .identity }
         HiddenPlayerManager.shared.play(song: first, inQueue: songs, contextName: playlist?.title ?? "Playlist")
     }
 
     @objc private func shuffleAllTapped() {
         guard !songs.isEmpty else { return }
+        FreqaHaptics.light()
         let shuffled = songs.shuffled()
         HiddenPlayerManager.shared.play(song: shuffled[0], inQueue: shuffled, contextName: playlist?.title ?? "Playlist")
     }
@@ -881,8 +1067,8 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
 
     @objc private func toggleEditMode() {
         tableView.setEditing(!tableView.isEditing, animated: true)
-        if let items = navigationItem.rightBarButtonItems, items.count > 2 {
-            items[2].title = tableView.isEditing ? "Done" : "Edit"
+        if let items = navigationItem.rightBarButtonItems, items.count > 1 {
+            items[1].title = tableView.isEditing ? "Done" : "Edit"
         }
     }
 
@@ -903,6 +1089,7 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+        FreqaHaptics.light()
         let song = songs[indexPath.row]
         HiddenPlayerManager.shared.play(song: song, inQueue: songs, contextName: playlist?.title ?? "Playlist")
     }

@@ -26,13 +26,16 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Settings"
-        view.backgroundColor = .systemGroupedBackground
+        view.backgroundColor = FreqaTheme.canvas
         navigationController?.navigationBar.prefersLargeTitles = true
 
         tableView.translatesAutoresizingMaskIntoConstraints = false
+        tableView.backgroundColor = FreqaTheme.canvas
+        tableView.separatorColor = FreqaTheme.separator
         tableView.delegate = self
         tableView.dataSource = self
-        tableView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 90, right: 0)
+        tableView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 112, right: 0)
+        tableView.tableFooterView = buildVersionFooter()
         view.addSubview(tableView)
 
         NSLayoutConstraint.activate([
@@ -61,12 +64,49 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
         tableView.reloadData()
     }
 
+    private func buildVersionFooter() -> UIView {
+        let footer = UIView(frame: CGRect(x: 0, y: 0, width: view.bounds.width, height: 64))
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.3"
+        let label = UILabel()
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.attributedText = FreqaType.trackedUppercase("FREQA v\(ver) • STUDIO EDITION", size: 10.5, weight: .bold, color: FreqaTheme.textTertiary)
+        label.textAlignment = .center
+        footer.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: footer.centerXAnchor),
+            label.topAnchor.constraint(equalTo: footer.topAnchor, constant: 18)
+        ])
+        return footer
+    }
+
+    private func makeSettingsIcon(_ systemName: String, tint: UIColor) -> UIImage? {
+        let size = CGSize(width: 28, height: 28)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { _ in
+            let path = UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 7)
+            tint.withAlphaComponent(0.16).setFill()
+            path.fill()
+            let cfg = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
+            if let img = UIImage(systemName: systemName, withConfiguration: cfg)?.withTintColor(tint, renderingMode: .alwaysOriginal) {
+                let pt = CGPoint(x: (size.width - img.size.width) / 2.0, y: (size.height - img.size.height) / 2.0)
+                img.draw(at: pt)
+            }
+        }
+    }
+
     func numberOfSections(in tableView: UITableView) -> Int {
         return Section.allCases.count
     }
 
     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         return Section(rawValue: section)?.headerTitle
+    }
+
+    func tableView(_ tableView: UITableView, willDisplayHeaderView view: UIView, forSection section: Int) {
+        if let header = view as? UITableViewHeaderFooterView {
+            header.textLabel?.font = FreqaType.caption(11.5)
+            header.textLabel?.textColor = FreqaTheme.textSecondary
+        }
     }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
@@ -82,39 +122,47 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "SettingsCell") ?? UITableViewCell(style: .value1, reuseIdentifier: "SettingsCell")
+        cell.backgroundColor = FreqaTheme.surface
         cell.accessoryView = nil
         cell.accessoryType = .disclosureIndicator
-        cell.detailTextLabel?.textColor = .secondaryLabel
-        cell.textLabel?.textColor = .label
+        cell.textLabel?.font = FreqaType.rowTitle(15)
+        cell.textLabel?.textColor = FreqaTheme.textPrimary
+        cell.detailTextLabel?.font = FreqaType.subtitle(13.5)
+        cell.detailTextLabel?.textColor = FreqaTheme.textSecondary
         let mgr = AudioSettingsManager.shared
 
         switch Section(rawValue: indexPath.section) {
         case .account:
             cell.textLabel?.text = "YouTube Music Account"
             let isLoggedIn = UserDefaults.standard.string(forKey: "YTCookies") != nil
+            cell.imageView?.image = makeSettingsIcon("person.crop.circle.fill", tint: isLoggedIn ? FreqaTheme.accent : UIColor(hex: "FF3B30"))
             cell.detailTextLabel?.text = isLoggedIn ? "Signed In" : "Sign In"
-            cell.detailTextLabel?.textColor = isLoggedIn ? .spotifyGreen : .systemBlue
+            cell.detailTextLabel?.textColor = isLoggedIn ? FreqaTheme.accent : FreqaTheme.textSecondary
 
         case .playback:
             switch indexPath.row {
             case 0:
                 cell.textLabel?.text = "Equalizer & Crossfade"
+                cell.imageView?.image = makeSettingsIcon("slider.vertical.3", tint: FreqaTheme.accent)
                 let cf = Int(round(mgr.crossfadeSeconds))
                 cell.detailTextLabel?.text = mgr.isEQEnabled ? "\(mgr.eqPresetName) • \(cf)s" : (cf > 0 ? "Crossfade \(cf)s" : "Off")
             case 1:
                 cell.textLabel?.text = "Sleep Timer"
+                cell.imageView?.image = makeSettingsIcon("moon.zzz.fill", tint: UIColor(hex: "8E7CFF"))
                 cell.detailTextLabel?.text = mgr.sleepTimerRemainingText ?? "Off"
-                if mgr.isSleepTimerActive { cell.detailTextLabel?.textColor = .spotifyGreen }
+                if mgr.isSleepTimerActive { cell.detailTextLabel?.textColor = FreqaTheme.accent }
             case 2:
                 cell.textLabel?.text = "Playback Speed"
+                cell.imageView?.image = makeSettingsIcon("speedometer", tint: UIColor(hex: "32ADE6"))
                 cell.detailTextLabel?.text = String(format: "%.2gx", mgr.playbackSpeed)
             default:
                 cell.textLabel?.text = "Autoplay Similar Songs"
+                cell.imageView?.image = makeSettingsIcon("infinity", tint: FreqaTheme.accent)
                 cell.detailTextLabel?.text = nil
                 cell.accessoryType = .none
                 let sw = UISwitch()
                 sw.isOn = mgr.isAutoplayEnabled
-                sw.onTintColor = .spotifyGreen
+                sw.onTintColor = FreqaTheme.accent
                 sw.addTarget(self, action: #selector(autoplaySwitchChanged(_:)), for: .valueChanged)
                 cell.accessoryView = sw
             }
@@ -123,27 +171,31 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
             switch indexPath.row {
             case 0:
                 cell.textLabel?.text = "Audio Quality"
+                cell.imageView?.image = makeSettingsIcon("waveform", tint: FreqaTheme.accent)
                 cell.detailTextLabel?.text = mgr.audioQuality
             case 1:
                 cell.textLabel?.text = "Data Saver"
+                cell.imageView?.image = makeSettingsIcon("leaf.fill", tint: FreqaTheme.warning)
                 cell.detailTextLabel?.text = nil
                 cell.accessoryType = .none
                 let sw = UISwitch()
                 sw.isOn = mgr.isDataSaverEnabled
-                sw.onTintColor = .spotifyGreen
+                sw.onTintColor = FreqaTheme.accent
                 sw.addTarget(self, action: #selector(dataSaverSwitchChanged(_:)), for: .valueChanged)
                 cell.accessoryView = sw
             case 2:
                 cell.textLabel?.text = "Auto Data Saver on Cellular"
+                cell.imageView?.image = makeSettingsIcon("antenna.radiowaves.left.and.right", tint: UIColor(hex: "32ADE6"))
                 cell.detailTextLabel?.text = nil
                 cell.accessoryType = .none
                 let sw = UISwitch()
                 sw.isOn = mgr.autoDataSaverOnCellular
-                sw.onTintColor = .spotifyGreen
+                sw.onTintColor = FreqaTheme.accent
                 sw.addTarget(self, action: #selector(autoCellularDataSaverChanged(_:)), for: .valueChanged)
                 cell.accessoryView = sw
             default:
                 cell.textLabel?.text = "Appearance"
+                cell.imageView?.image = makeSettingsIcon("circle.lefthalf.filled", tint: UIColor(hex: "A78BFA"))
                 let modes = ["System", "Dark", "Light"]
                 cell.detailTextLabel?.text = modes[min(max(0, mgr.appearanceMode), 2)]
             }
@@ -152,20 +204,23 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
             switch indexPath.row {
             case 0:
                 cell.textLabel?.text = "Private Session"
+                cell.imageView?.image = makeSettingsIcon("eye.slash.fill", tint: UIColor(hex: "9CA3AF"))
                 cell.detailTextLabel?.text = nil
                 cell.accessoryType = .none
                 let sw = UISwitch()
                 sw.isOn = mgr.isPrivateSession
-                sw.onTintColor = .spotifyGreen
+                sw.onTintColor = FreqaTheme.accent
                 sw.addTarget(self, action: #selector(privateSessionChanged(_:)), for: .valueChanged)
                 cell.accessoryView = sw
             case 1:
-                cell.textLabel?.text = "Your Wrapped (Listening Stats)"
+                cell.textLabel?.text = "Your Wrapped"
+                cell.imageView?.image = makeSettingsIcon("chart.bar.fill", tint: FreqaTheme.accent)
                 cell.detailTextLabel?.text = "\(LibraryStore.shared.totalListeningMinutes()) min"
-                cell.detailTextLabel?.textColor = .spotifyGreen
+                cell.detailTextLabel?.textColor = FreqaTheme.accent
             default:
                 cell.textLabel?.text = "Clear Listening History"
-                cell.textLabel?.textColor = .systemRed
+                cell.imageView?.image = makeSettingsIcon("trash.fill", tint: FreqaTheme.danger)
+                cell.textLabel?.textColor = FreqaTheme.danger
                 cell.detailTextLabel?.text = nil
                 cell.accessoryType = .none
             }
@@ -174,22 +229,27 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
             switch indexPath.row {
             case 0:
                 cell.textLabel?.text = "Download Format"
+                cell.imageView?.image = makeSettingsIcon("doc.badge.gearshape.fill", tint: UIColor(hex: "38BDF8"))
                 cell.detailTextLabel?.text = mgr.downloadFormatPreference
             case 1:
                 cell.textLabel?.text = "Download Folder"
+                cell.imageView?.image = makeSettingsIcon("folder.fill", tint: UIColor(hex: "F59E0B"))
                 cell.detailTextLabel?.text = mgr.customDownloadFolderName ?? "Freqa App Storage"
             case 2:
                 cell.textLabel?.text = "Offline Downloads"
+                cell.imageView?.image = makeSettingsIcon("arrow.down.circle.fill", tint: FreqaTheme.accent)
                 let count = DownloadManager.shared.getDownloadedSongs().count
-                cell.detailTextLabel?.text = "\(count) songs (\(DownloadManager.shared.totalDownloadsSizeFormatted()))"
+                cell.detailTextLabel?.text = "\(count) tracks (\(DownloadManager.shared.totalDownloadsSizeFormatted()))"
             case 3:
                 cell.textLabel?.text = "Clear Streaming & Image Cache"
+                cell.imageView?.image = makeSettingsIcon("sparkles", tint: UIColor(hex: "9CA3AF"))
                 cell.detailTextLabel?.text = nil
             default:
                 cell.textLabel?.text = "Discord Rich Presence"
                 let hasRPC = DiscordRPCManager.shared.isConfigured
+                cell.imageView?.image = makeSettingsIcon("gamecontroller.fill", tint: UIColor(hex: "5865F2"))
                 cell.detailTextLabel?.text = hasRPC ? DiscordRPCManager.shared.connectionStatusText : "Connect"
-                cell.detailTextLabel?.textColor = hasRPC ? .spotifyGreen : .systemBlue
+                cell.detailTextLabel?.textColor = hasRPC ? FreqaTheme.accent : UIColor(hex: "5865F2")
             }
 
         case .none:
@@ -200,6 +260,7 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+        FreqaHaptics.light()
 
         switch Section(rawValue: indexPath.section) {
         case .account:
@@ -333,11 +394,8 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
     private func clearCache() {
         URLCache.shared.removeAllCachedResponses()
         ImageLoader.shared.clearCache()
-        let alert = UIAlertController(title: "Cache Cleared", message: "Temporary streaming and image cache wiped.", preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default))
-        present(alert, animated: true)
+        SongContextMenu.showToast("Cache cleared", in: self)
     }
-
 
     private func showDownloadFormatSheet() {
         let current = AudioSettingsManager.shared.downloadFormatPreference

@@ -5,16 +5,18 @@ import CoreMotion
 class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
     var song: Song?
 
-    // Dynamic Background
+    // Dynamic Extracted-Palette Canvas + Subtle Artwork Glow
     private let backgroundImageView = UIImageView()
-    private let backgroundBlur = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
+    private let backgroundBlur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+    private let dynamicGradientLayer = CAGradientLayer()
 
     // Scrollable Spotify-style Now Playing Canvas
     private let scrollView = UIScrollView()
     private let contentStack = UIStackView()
 
-    // Top Bar
+    // Top Bar (2-line Spotify editorial header)
     private let dismissButton = UIButton(type: .system)
+    private let contextSubtitleLabel = UILabel()
     private let contextHeaderLabel = UILabel()
     private let moreButton = UIButton(type: .system)
 
@@ -37,18 +39,20 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
     private let artistButton = UIButton(type: .system)
     private let likeButton = UIButton(type: .system)
 
-    // Scrubber
-    private let progressSlider = UISlider()
+    // Custom Spotify-Style Expanding Pill Scrubber
+    private let progressSlider = FreqaScrubber()
     private let currentTimeLabel = UILabel()
     private let remainingTimeLabel = UILabel()
     private var isDraggingSlider = false
 
-    // Glassmorphic Transport Buttons
+    // Pure Editorial Transport Buttons + Active Indicator Dots
     private let playPauseButton = UIButton(type: .system)
     private let nextButton = UIButton(type: .system)
     private let prevButton = UIButton(type: .system)
     private let shuffleButton = UIButton(type: .system)
     private let repeatButton = UIButton(type: .system)
+    private let shuffleDot = UIView()
+    private let repeatDot = UIView()
 
     // Utility Row
     private let routePickerView = AVRoutePickerView()
@@ -63,6 +67,7 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
     private let lyricsButton = UIButton(type: .system)
 
     // Inline Scrollable Spotify Cards (below controls)
+    private var inlineLyricsCardView: UIView?
     private let inlineLyricsLabel = UILabel()
     private var inlineLyrics: [LyricLine] = []
     private var inlineLyricIndex: Int = -1
@@ -85,7 +90,7 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .black
+        view.backgroundColor = UIColor(hex: "121212")
 
         setupObservers()
         setupResponsiveUI()
@@ -96,6 +101,7 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         sheenLayer.frame = coverImageView.bounds
+        dynamicGradientLayer.frame = view.bounds
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -130,30 +136,50 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
         backgroundImageView.frame = view.bounds
         backgroundImageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         backgroundImageView.contentMode = .scaleAspectFill
+        backgroundImageView.alpha = 0.24
         view.addSubview(backgroundImageView)
 
         backgroundBlur.frame = view.bounds
         backgroundBlur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        backgroundBlur.alpha = 0.65
         view.addSubview(backgroundBlur)
 
-        // Top Bar (pinned above scrollView)
+        dynamicGradientLayer.colors = [
+            ArtworkPalette.fallback.vibrant.withAlphaComponent(0.88).cgColor,
+            ArtworkPalette.fallback.deep.withAlphaComponent(0.95).cgColor,
+            UIColor(hex: "121212").cgColor
+        ]
+        dynamicGradientLayer.locations = [0.0, 0.48, 0.90]
+        dynamicGradientLayer.startPoint = CGPoint(x: 0.35, y: 0.0)
+        dynamicGradientLayer.endPoint = CGPoint(x: 0.65, y: 1.0)
+        view.layer.insertSublayer(dynamicGradientLayer, above: backgroundBlur.layer)
+
+        // Top Bar (2-line Spotify editorial header)
         dismissButton.translatesAutoresizingMaskIntoConstraints = false
         dismissButton.setImage(UIImage(systemName: "chevron.down", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .bold)), for: .normal)
         dismissButton.tintColor = .white
         dismissButton.addTarget(self, action: #selector(dismissTapped), for: .touchUpInside)
 
-        contextHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
-        contextHeaderLabel.font = .systemFont(ofSize: 12, weight: .bold)
-        contextHeaderLabel.textColor = UIColor.white.withAlphaComponent(0.78)
+        contextSubtitleLabel.attributedText = FreqaType.trackedUppercase("PLAYING FROM", size: 9.5, weight: .bold, color: UIColor.white.withAlphaComponent(0.62))
+        contextSubtitleLabel.textAlignment = .center
+
+        contextHeaderLabel.font = .systemFont(ofSize: 13, weight: .bold)
+        contextHeaderLabel.textColor = .white
         contextHeaderLabel.textAlignment = .center
-        contextHeaderLabel.text = HiddenPlayerManager.shared.currentContextName.uppercased()
+        contextHeaderLabel.lineBreakMode = .byTruncatingTail
+        contextHeaderLabel.text = HiddenPlayerManager.shared.currentContextName
+
+        let headerTitleStack = UIStackView(arrangedSubviews: [contextSubtitleLabel, contextHeaderLabel])
+        headerTitleStack.axis = .vertical
+        headerTitleStack.alignment = .center
+        headerTitleStack.spacing = 1
 
         moreButton.translatesAutoresizingMaskIntoConstraints = false
         moreButton.setImage(UIImage(systemName: "ellipsis", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .bold)), for: .normal)
         moreButton.tintColor = .white
         moreButton.addTarget(self, action: #selector(moreTapped), for: .touchUpInside)
 
-        let topBar = UIStackView(arrangedSubviews: [dismissButton, contextHeaderLabel, moreButton])
+        let topBar = UIStackView(arrangedSubviews: [dismissButton, headerTitleStack, moreButton])
         topBar.translatesAutoresizingMaskIntoConstraints = false
         topBar.axis = .horizontal
         topBar.alignment = .center
@@ -183,10 +209,12 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
         for previewView in [prevCoverImageView, nextCoverImageView] {
             previewView.translatesAutoresizingMaskIntoConstraints = false
             previewView.contentMode = .scaleAspectFill
-            previewView.layer.cornerRadius = 18
+            previewView.layer.cornerRadius = 12
             previewView.layer.cornerCurve = .continuous
             previewView.clipsToBounds = true
             previewView.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+            previewView.layer.borderWidth = 0.5
+            previewView.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
             previewView.alpha = 0
             previewView.isUserInteractionEnabled = false
             artStageView.addSubview(previewView)
@@ -194,9 +222,9 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
 
         shadowView.translatesAutoresizingMaskIntoConstraints = false
         shadowView.layer.shadowColor = UIColor.black.cgColor
-        shadowView.layer.shadowOpacity = 0.56
-        shadowView.layer.shadowOffset = CGSize(width: 0, height: 14)
-        shadowView.layer.shadowRadius = 24
+        shadowView.layer.shadowOpacity = 0.58
+        shadowView.layer.shadowOffset = CGSize(width: 0, height: 16)
+        shadowView.layer.shadowRadius = 26
         shadowView.isUserInteractionEnabled = true
         artStageView.addSubview(shadowView)
 
@@ -209,10 +237,12 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
 
         coverImageView.translatesAutoresizingMaskIntoConstraints = false
         coverImageView.contentMode = .scaleAspectFill
-        coverImageView.layer.cornerRadius = 18
+        coverImageView.layer.cornerRadius = 12
         coverImageView.layer.cornerCurve = .continuous
         coverImageView.clipsToBounds = true
         coverImageView.backgroundColor = UIColor.white.withAlphaComponent(0.08)
+        coverImageView.layer.borderWidth = 0.5
+        coverImageView.layer.borderColor = UIColor.white.withAlphaComponent(0.15).cgColor
         shadowView.addSubview(coverImageView)
 
         sheenLayer.colors = [
@@ -276,22 +306,21 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
         metaRow.alignment = .center
         metaRow.spacing = 10
 
-        // Scrubber
-        progressSlider.minimumTrackTintColor = .white
-        progressSlider.maximumTrackTintColor = UIColor.white.withAlphaComponent(0.22)
-        let thumbConfig = UIImage.SymbolConfiguration(pointSize: 13, weight: .bold)
-        let thumbImg = UIImage(systemName: "circle.fill", withConfiguration: thumbConfig)?.withTintColor(.white, renderingMode: .alwaysOriginal)
-        progressSlider.setThumbImage(thumbImg, for: .normal)
+        // Custom Spotify-Style Expanding Pill Scrubber
+        progressSlider.translatesAutoresizingMaskIntoConstraints = false
+        progressSlider.fillColor = .white
+        progressSlider.trackColor = UIColor.white.withAlphaComponent(0.24)
+        progressSlider.heightAnchor.constraint(equalToConstant: 26).isActive = true
         progressSlider.addTarget(self, action: #selector(sliderTouchBegan), for: .touchDown)
         progressSlider.addTarget(self, action: #selector(sliderValueChanged), for: .valueChanged)
         progressSlider.addTarget(self, action: #selector(sliderTouchEnded), for: [.touchUpInside, .touchUpOutside])
 
-        currentTimeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        currentTimeLabel.textColor = UIColor.white.withAlphaComponent(0.55)
+        currentTimeLabel.font = FreqaType.mono(11.5, weight: .semibold)
+        currentTimeLabel.textColor = UIColor.white.withAlphaComponent(0.62)
         currentTimeLabel.text = "0:00"
 
-        remainingTimeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        remainingTimeLabel.textColor = UIColor.white.withAlphaComponent(0.55)
+        remainingTimeLabel.font = FreqaType.mono(11.5, weight: .semibold)
+        remainingTimeLabel.textColor = UIColor.white.withAlphaComponent(0.62)
         remainingTimeLabel.text = "-0:00"
         remainingTimeLabel.textAlignment = .right
 
@@ -300,22 +329,22 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
 
         let progressStack = UIStackView(arrangedSubviews: [progressSlider, timeRow])
         progressStack.axis = .vertical
-        progressStack.spacing = 4
+        progressStack.spacing = 2
 
-        // Transport Buttons
-        let playSize: CGFloat = isCompactScreen ? 60 : 68
+        // Pure Editorial Transport Buttons (Spotify Encore hardware restraint)
+        let playSize: CGFloat = isCompactScreen ? 62 : 68
         let skipSize: CGFloat = isCompactScreen ? 44 : 50
-        let modeSize: CGFloat = isCompactScreen ? 36 : 40
+        let modeSize: CGFloat = isCompactScreen ? 38 : 42
 
         styleCircleButton(playPauseButton, size: playSize, isPrimary: true)
-        styleCircleButton(prevButton, size: skipSize, isPrimary: false)
-        styleCircleButton(nextButton, size: skipSize, isPrimary: false)
-        styleCircleButton(shuffleButton, size: modeSize, isPrimary: false)
-        styleCircleButton(repeatButton, size: modeSize, isPrimary: false)
+        styleBorderlessTransportButton(prevButton, size: skipSize)
+        styleBorderlessTransportButton(nextButton, size: skipSize)
+        styleBorderlessTransportButton(shuffleButton, size: modeSize)
+        styleBorderlessTransportButton(repeatButton, size: modeSize)
 
-        let skipIconConfig = UIImage.SymbolConfiguration(pointSize: isCompactScreen ? 17 : 19, weight: .bold)
-        prevButton.setImage(UIImage(systemName: "backward.fill", withConfiguration: skipIconConfig), for: .normal)
-        nextButton.setImage(UIImage(systemName: "forward.fill", withConfiguration: skipIconConfig), for: .normal)
+        let skipIconConfig = UIImage.SymbolConfiguration(pointSize: isCompactScreen ? 25 : 28, weight: .bold)
+        prevButton.setImage(UIImage(systemName: "backward.end.fill", withConfiguration: skipIconConfig), for: .normal)
+        nextButton.setImage(UIImage(systemName: "forward.end.fill", withConfiguration: skipIconConfig), for: .normal)
 
         playPauseButton.addTarget(self, action: #selector(togglePlayPause), for: .touchUpInside)
         prevButton.addTarget(self, action: #selector(prevTapped), for: .touchUpInside)
@@ -323,7 +352,26 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
         shuffleButton.addTarget(self, action: #selector(shuffleTapped), for: .touchUpInside)
         repeatButton.addTarget(self, action: #selector(repeatTapped), for: .touchUpInside)
 
-        let transportStack = UIStackView(arrangedSubviews: [shuffleButton, prevButton, playPauseButton, nextButton, repeatButton])
+        for dot in [shuffleDot, repeatDot] {
+            dot.translatesAutoresizingMaskIntoConstraints = false
+            dot.backgroundColor = FreqaTheme.accent
+            dot.layer.cornerRadius = 2.25
+            dot.alpha = 0
+            dot.widthAnchor.constraint(equalToConstant: 4.5).isActive = true
+            dot.heightAnchor.constraint(equalToConstant: 4.5).isActive = true
+        }
+
+        let shuffleWrap = UIStackView(arrangedSubviews: [shuffleButton, shuffleDot])
+        shuffleWrap.axis = .vertical
+        shuffleWrap.alignment = .center
+        shuffleWrap.spacing = 2
+
+        let repeatWrap = UIStackView(arrangedSubviews: [repeatButton, repeatDot])
+        repeatWrap.axis = .vertical
+        repeatWrap.alignment = .center
+        repeatWrap.spacing = 2
+
+        let transportStack = UIStackView(arrangedSubviews: [shuffleWrap, prevButton, playPauseButton, nextButton, repeatWrap])
         transportStack.axis = .horizontal
         transportStack.distribution = .equalCentering
         transportStack.alignment = .center
@@ -615,22 +663,23 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
     }
 
     // MARK: - Scrollable Cards (Inline Lyrics, About the Song, SongDNA, About the Artist)
-    private func makeGlassCard(accentColor: UIColor = UIColor.white.withAlphaComponent(0.11)) -> UIStackView {
+    private func makeGlassCard(accentColor: UIColor = UIColor(hex: "1C1C1E").withAlphaComponent(0.92)) -> UIStackView {
         let card = UIStackView()
         card.axis = .vertical
         card.spacing = 12
         card.backgroundColor = accentColor
-        card.layer.cornerRadius = 18
+        card.layer.cornerRadius = 16
         card.layer.cornerCurve = .continuous
         card.layer.borderWidth = 0.5
-        card.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        card.layer.borderColor = UIColor.white.withAlphaComponent(0.10).cgColor
         card.isLayoutMarginsRelativeArrangement = true
-        card.layoutMargins = UIEdgeInsets(top: 16, left: 18, bottom: 18, right: 18)
+        card.layoutMargins = UIEdgeInsets(top: 18, left: 18, bottom: 18, right: 18)
         return card
     }
 
     private func buildInlineLyricsCard() -> UIView {
-        let card = makeGlassCard(accentColor: UIColor(hex: "1B3B2B").withAlphaComponent(0.75))
+        let card = makeGlassCard(accentColor: ArtworkPalette.fallback.vibrant)
+        inlineLyricsCardView = card
 
         let titleLbl = UILabel()
         titleLbl.text = "Lyrics"
@@ -1330,6 +1379,16 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
         btn.addTarget(self, action: action, for: .touchUpInside)
     }
 
+    private func styleBorderlessTransportButton(_ button: UIButton, size: CGFloat) {
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.widthAnchor.constraint(equalToConstant: size).isActive = true
+        button.heightAnchor.constraint(equalToConstant: size).isActive = true
+        button.backgroundColor = .clear
+        button.tintColor = .white
+        button.addTarget(self, action: #selector(animateButtonPress(_:)), for: .touchDown)
+        button.addTarget(self, action: #selector(animateButtonRelease(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+    }
+
     private func styleCircleButton(_ button: UIButton, size: CGFloat, isPrimary: Bool) {
         button.translatesAutoresizingMaskIntoConstraints = false
         button.widthAnchor.constraint(equalToConstant: size).isActive = true
@@ -1384,9 +1443,32 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
         }
     }
 
+    private func applyDynamicPalette(_ palette: ArtworkPalette) {
+        let targetColors = [
+            palette.vibrant.withAlphaComponent(0.90).cgColor,
+            palette.deep.withAlphaComponent(0.96).cgColor,
+            UIColor(hex: "121212").cgColor
+        ]
+        let anim = CABasicAnimation(keyPath: "colors")
+        anim.fromValue = dynamicGradientLayer.colors
+        anim.toValue = targetColors
+        anim.duration = 0.55
+        anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        dynamicGradientLayer.add(anim, forKey: "playerPaletteShift")
+        dynamicGradientLayer.colors = targetColors
+
+        UIView.animate(withDuration: 0.45) {
+            self.inlineLyricsCardView?.backgroundColor = palette.vibrant.adjustedHSB(
+                saturationRange: 0.42...0.78,
+                brightnessRange: 0.36...0.52
+            )
+            self.shadowView.layer.shadowColor = palette.deep.cgColor
+        }
+    }
+
     private func configureWithSong() {
         guard let song = song else { return }
-        contextHeaderLabel.text = HiddenPlayerManager.shared.currentContextName.uppercased()
+        contextHeaderLabel.text = HiddenPlayerManager.shared.currentContextName
         titleLabel.text = song.title
         artistButton.setTitle(song.artist, for: .normal)
 
@@ -1408,6 +1490,10 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
             }
             UIView.transition(with: self.backgroundImageView, duration: 0.55, options: .transitionCrossDissolve) {
                 self.backgroundImageView.image = image
+            }
+            ArtworkPaletteCache.shared.extract(from: image, cacheKey: song.id) { [weak self] palette in
+                guard let self = self, self.song?.id == song.id else { return }
+                self.applyDynamicPalette(palette)
             }
         }
     }
@@ -1656,30 +1742,30 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
 
     @objc private func updateShuffleUI() {
         let mode = HiddenPlayerManager.shared.shuffleMode
-        let iconConfig = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        let iconConfig = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
         switch mode {
         case .off:
             shuffleButton.setImage(UIImage(systemName: "shuffle", withConfiguration: iconConfig), for: .normal)
-            shuffleButton.backgroundColor = UIColor.white.withAlphaComponent(0.12)
-            shuffleButton.tintColor = UIColor.white.withAlphaComponent(0.6)
+            shuffleButton.tintColor = UIColor.white.withAlphaComponent(0.65)
+            shuffleDot.alpha = 0
         case .normal:
             shuffleButton.setImage(UIImage(systemName: "shuffle", withConfiguration: iconConfig), for: .normal)
-            shuffleButton.backgroundColor = UIColor.spotifyGreen.withAlphaComponent(0.28)
-            shuffleButton.tintColor = .spotifyGreen
+            shuffleButton.tintColor = FreqaTheme.accent
+            shuffleDot.alpha = 1
         case .smart:
             shuffleButton.setImage(UIImage(systemName: "sparkles", withConfiguration: iconConfig), for: .normal)
-            shuffleButton.backgroundColor = UIColor.spotifyGreen.withAlphaComponent(0.35)
-            shuffleButton.tintColor = .spotifyGreen
+            shuffleButton.tintColor = FreqaTheme.accent
+            shuffleDot.alpha = 1
         }
     }
 
     @objc private func updateRepeatUI() {
         let mode = HiddenPlayerManager.shared.repeatMode
         let iconName = mode == .one ? "repeat.1" : "repeat"
-        let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        let config = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
         repeatButton.setImage(UIImage(systemName: iconName, withConfiguration: config), for: .normal)
-        repeatButton.backgroundColor = mode != .off ? UIColor.spotifyGreen.withAlphaComponent(0.28) : UIColor.white.withAlphaComponent(0.12)
-        repeatButton.tintColor = mode != .off ? .spotifyGreen : UIColor.white.withAlphaComponent(0.6)
+        repeatButton.tintColor = mode != .off ? FreqaTheme.accent : UIColor.white.withAlphaComponent(0.65)
+        repeatDot.alpha = mode != .off ? 1 : 0
     }
 
     @objc private func handleSongChange(_ notification: Notification) {

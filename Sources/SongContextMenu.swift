@@ -1,24 +1,21 @@
 import UIKit
 
-/// Reusable Spotify-style action sheets, playlist pickers, artist view, sleep timer, and playback speed menus.
+/// Reusable flagship action sheets, playlist pickers, toast feedback, artist hero page, sleep timer, and playback speed menus.
 final class SongContextMenu {
 
     static func presentSongOptions(for song: Song, from presenter: UIViewController, sourceView: UIView? = nil) {
         let sheet = UIAlertController(title: song.title, message: song.artist, preferredStyle: .actionSheet)
 
-        // 1. Like / Unlike
         let isLiked = LibraryStore.shared.isLiked(song.id)
         sheet.addAction(UIAlertAction(title: isLiked ? "Remove from Liked Songs" : "Add to Liked Songs", style: .default) { _ in
             LibraryStore.shared.toggleLike(song)
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            FreqaHaptics.light()
         })
 
-        // 2. Add to Playlist
         sheet.addAction(UIAlertAction(title: "Add to Playlist...", style: .default) { _ in
             presentPlaylistPicker(for: song, from: presenter)
         })
 
-        // 3. Play Next / Add to Queue
         sheet.addAction(UIAlertAction(title: "Play Next", style: .default) { _ in
             HiddenPlayerManager.shared.playNext(song)
             showToast("Playing next: \(song.title)", in: presenter)
@@ -29,13 +26,11 @@ final class SongContextMenu {
             showToast("Added to queue", in: presenter)
         })
 
-        // 4. Song Radio
         sheet.addAction(UIAlertAction(title: "Go to Song Radio", style: .default) { _ in
             showToast("Starting \(song.title) Radio...", in: presenter)
             HiddenPlayerManager.shared.startSongRadio(from: song)
         })
 
-        // 5. View Artist
         if !song.artist.isEmpty && song.artist != "Unknown Artist" && song.artist != "Local File" {
             sheet.addAction(UIAlertAction(title: "Go to Artist (\(song.artist))", style: .default) { _ in
                 let artistVC = ArtistViewController(artistName: song.artist)
@@ -48,7 +43,6 @@ final class SongContextMenu {
             })
         }
 
-        // 6. Download / Delete Download
         if !song.isLocalImport {
             if DownloadManager.shared.isSongDownloaded(song.id) {
                 sheet.addAction(UIAlertAction(title: "Remove Download", style: .destructive) { _ in
@@ -64,7 +58,6 @@ final class SongContextMenu {
             }
         }
 
-        // 7. Share
         if !song.isLocalImport {
             sheet.addAction(UIAlertAction(title: "Share Song", style: .default) { _ in
                 let shareText = "Listen to \(song.title) by \(song.artist) on YouTube Music: https://music.youtube.com/watch?v=\(song.id)"
@@ -169,45 +162,85 @@ final class SongContextMenu {
         presenter.present(sheet, animated: true)
     }
 
+    /// Spotify-style crisp inverted floating pill toast with tactile spring entrance
     static func showToast(_ message: String, in presenter: UIViewController) {
         DispatchQueue.main.async {
-            let toast = UILabel()
-            toast.text = "  \(message)  "
-            toast.font = .systemFont(ofSize: 13, weight: .semibold)
-            toast.textColor = .white
-            toast.backgroundColor = UIColor.black.withAlphaComponent(0.84)
-            toast.textAlignment = .center
-            toast.layer.cornerRadius = 16
-            toast.clipsToBounds = true
-            toast.alpha = 0
-            toast.translatesAutoresizingMaskIntoConstraints = false
+            let container = UIView()
+            container.translatesAutoresizingMaskIntoConstraints = false
+            container.backgroundColor = FreqaTheme.textPrimary
+            container.layer.cornerRadius = 20
+            container.layer.cornerCurve = .continuous
+            container.layer.shadowColor = UIColor.black.cgColor
+            container.layer.shadowOpacity = 0.32
+            container.layer.shadowOffset = CGSize(width: 0, height: 8)
+            container.layer.shadowRadius = 16
+            container.alpha = 0
+            container.transform = CGAffineTransform(translationX: 0, y: 14).scaledBy(x: 0.94, y: 0.94)
+
+            let dot = UIView()
+            dot.translatesAutoresizingMaskIntoConstraints = false
+            dot.backgroundColor = FreqaTheme.accent
+            dot.layer.cornerRadius = 3.5
+            dot.widthAnchor.constraint(equalToConstant: 7).isActive = true
+            dot.heightAnchor.constraint(equalToConstant: 7).isActive = true
+
+            let label = UILabel()
+            label.text = message
+            label.font = .systemFont(ofSize: 13.5, weight: .bold)
+            label.textColor = FreqaTheme.canvas
+            label.numberOfLines = 1
+            label.lineBreakMode = .byTruncatingTail
+
+            let stack = UIStackView(arrangedSubviews: [dot, label])
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            stack.axis = .horizontal
+            stack.alignment = .center
+            stack.spacing = 8
+            container.addSubview(stack)
 
             let hostView = presenter.view.window ?? presenter.view!
-            hostView.addSubview(toast)
+            hostView.addSubview(container)
+
             NSLayoutConstraint.activate([
-                toast.centerXAnchor.constraint(equalTo: hostView.centerXAnchor),
-                toast.bottomAnchor.constraint(equalTo: hostView.safeAreaLayoutGuide.bottomAnchor, constant: -115),
-                toast.heightAnchor.constraint(equalToConstant: 34),
-                toast.widthAnchor.constraint(lessThanOrEqualTo: hostView.widthAnchor, constant: -40)
+                stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
+                stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -10),
+                stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
+                stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
+
+                container.centerXAnchor.constraint(equalTo: hostView.centerXAnchor),
+                container.bottomAnchor.constraint(equalTo: hostView.safeAreaLayoutGuide.bottomAnchor, constant: -122),
+                container.widthAnchor.constraint(lessThanOrEqualTo: hostView.widthAnchor, constant: -36)
             ])
 
-            UIView.animate(withDuration: 0.22) { toast.alpha = 1.0 }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                UIView.animate(withDuration: 0.25, animations: { toast.alpha = 0 }) { _ in
-                    toast.removeFromSuperview()
+            FreqaSpring.snappy {
+                container.alpha = 1.0
+                container.transform = .identity
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                UIView.animate(withDuration: 0.24, animations: {
+                    container.alpha = 0
+                    container.transform = CGAffineTransform(translationX: 0, y: 10)
+                }) { _ in
+                    container.removeFromSuperview()
                 }
             }
         }
     }
 }
 
-// MARK: - Spotify-style Artist Page
+// MARK: - Editorial Spotify-Style Artist Hero Page
+
 class ArtistViewController: UIViewController, UITableViewDelegate, UITableViewDataSource {
     private let artistName: String
     private var songs: [Song] = []
     private let tableView = UITableView(frame: .zero, style: .plain)
+
+    private let heroWashLayer = CAGradientLayer()
+    private let heroArtworkView = UIImageView()
+    private let metaSubtitleLabel = UILabel()
     private let followButton = UIButton(type: .system)
-    private let shufflePlayButton = UIButton(type: .system)
+    private let shuffleButton = UIButton(type: .system)
+    private let playFabButton = UIButton(type: .system)
     private let spinner = UIActivityIndicatorView(style: .medium)
 
     init(artistName: String) {
@@ -219,58 +252,140 @@ class ArtistViewController: UIViewController, UITableViewDelegate, UITableViewDa
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = artistName
-        view.backgroundColor = .systemBackground
+        title = ""
+        view.backgroundColor = FreqaTheme.canvas
+        navigationItem.largeTitleDisplayMode = .never
         if navigationController?.viewControllers.first == self {
             navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .close, target: self, action: #selector(closeSelf))
         }
         setupHeaderAndTable()
         loadArtistSongs()
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshNowPlaying), name: .nowPlayingUpdated, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     @objc private func closeSelf() { dismiss(animated: true) }
+    @objc private func refreshNowPlaying() { tableView.reloadData() }
 
     private func setupHeaderAndTable() {
-        let header = UIView(frame: CGRect(x: 0, y: 0, width: view.bounds.width, height: 140))
+        let header = UIView(frame: CGRect(x: 0, y: 0, width: view.bounds.width, height: 292))
+        header.backgroundColor = .clear
+
+        heroWashLayer.frame = header.bounds
+        heroWashLayer.colors = [
+            ArtworkPalette.fallback.vibrant.withAlphaComponent(0.75).cgColor,
+            ArtworkPalette.fallback.deep.withAlphaComponent(0.45).cgColor,
+            FreqaTheme.canvas.cgColor
+        ]
+        heroWashLayer.locations = [0.0, 0.55, 1.0]
+        header.layer.insertSublayer(heroWashLayer, at: 0)
+
+        let avatarShadow = UIView()
+        avatarShadow.translatesAutoresizingMaskIntoConstraints = false
+        avatarShadow.layer.shadowColor = UIColor.black.cgColor
+        avatarShadow.layer.shadowOpacity = 0.45
+        avatarShadow.layer.shadowOffset = CGSize(width: 0, height: 10)
+        avatarShadow.layer.shadowRadius = 18
+        header.addSubview(avatarShadow)
+
+        heroArtworkView.translatesAutoresizingMaskIntoConstraints = false
+        heroArtworkView.contentMode = .scaleAspectFill
+        heroArtworkView.layer.cornerRadius = 56
+        heroArtworkView.clipsToBounds = true
+        heroArtworkView.backgroundColor = FreqaTheme.surfaceElevated
+        heroArtworkView.layer.borderWidth = 1.0
+        heroArtworkView.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        heroArtworkView.image = UIImage(systemName: "person.fill")
+        heroArtworkView.tintColor = FreqaTheme.textTertiary
+        avatarShadow.addSubview(heroArtworkView)
 
         let nameLabel = UILabel()
         nameLabel.text = artistName
-        nameLabel.font = .systemFont(ofSize: 28, weight: .heavy)
+        nameLabel.font = FreqaType.display(30)
+        nameLabel.textColor = FreqaTheme.textPrimary
+        nameLabel.numberOfLines = 2
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
         header.addSubview(nameLabel)
 
+        metaSubtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        metaSubtitleLabel.text = "Artist"
+        metaSubtitleLabel.font = FreqaType.subtitle(13)
+        metaSubtitleLabel.textColor = FreqaTheme.textSecondary
+        header.addSubview(metaSubtitleLabel)
+
         followButton.translatesAutoresizingMaskIntoConstraints = false
-        followButton.layer.cornerRadius = 18
-        followButton.layer.borderWidth = 1
-        followButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .bold)
+        followButton.layer.cornerRadius = 16
+        followButton.layer.cornerCurve = .continuous
+        followButton.layer.borderWidth = 1.0
+        followButton.titleLabel?.font = FreqaType.chip(13)
+        followButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 16, bottom: 6, right: 16)
         followButton.addTarget(self, action: #selector(toggleFollow), for: .touchUpInside)
         header.addSubview(followButton)
 
-        shufflePlayButton.translatesAutoresizingMaskIntoConstraints = false
-        shufflePlayButton.setTitle("  Shuffle Play", for: .normal)
-        shufflePlayButton.setImage(UIImage(systemName: "play.fill"), for: .normal)
-        shufflePlayButton.backgroundColor = .spotifyGreen
-        shufflePlayButton.tintColor = .black
-        shufflePlayButton.setTitleColor(.black, for: .normal)
-        shufflePlayButton.layer.cornerRadius = 18
-        shufflePlayButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .bold)
-        shufflePlayButton.addTarget(self, action: #selector(shufflePlayTapped), for: .touchUpInside)
-        header.addSubview(shufflePlayButton)
+        let shuffleCfg = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+        shuffleButton.translatesAutoresizingMaskIntoConstraints = false
+        shuffleButton.setImage(UIImage(systemName: "shuffle", withConfiguration: shuffleCfg), for: .normal)
+        shuffleButton.tintColor = FreqaTheme.textSecondary
+        shuffleButton.addTarget(self, action: #selector(shufflePlayTapped), for: .touchUpInside)
+        header.addSubview(shuffleButton)
+
+        let playCfg = UIImage.SymbolConfiguration(pointSize: 20, weight: .bold)
+        playFabButton.translatesAutoresizingMaskIntoConstraints = false
+        playFabButton.setImage(UIImage(systemName: "play.fill", withConfiguration: playCfg), for: .normal)
+        playFabButton.backgroundColor = FreqaTheme.accent
+        playFabButton.tintColor = .black
+        playFabButton.layer.cornerRadius = 26
+        playFabButton.layer.shadowColor = FreqaTheme.accent.cgColor
+        playFabButton.layer.shadowOpacity = 0.32
+        playFabButton.layer.shadowOffset = CGSize(width: 0, height: 6)
+        playFabButton.layer.shadowRadius = 12
+        playFabButton.addTarget(self, action: #selector(playTopTapped), for: .touchUpInside)
+        header.addSubview(playFabButton)
+
+        let popularLabel = UILabel()
+        popularLabel.translatesAutoresizingMaskIntoConstraints = false
+        popularLabel.text = "Popular"
+        popularLabel.font = FreqaType.sectionTitle(18)
+        popularLabel.textColor = FreqaTheme.textPrimary
+        header.addSubview(popularLabel)
 
         NSLayoutConstraint.activate([
-            nameLabel.topAnchor.constraint(equalTo: header.topAnchor, constant: 20),
+            avatarShadow.topAnchor.constraint(equalTo: header.topAnchor, constant: 12),
+            avatarShadow.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
+            avatarShadow.widthAnchor.constraint(equalToConstant: 112),
+            avatarShadow.heightAnchor.constraint(equalToConstant: 112),
+
+            heroArtworkView.topAnchor.constraint(equalTo: avatarShadow.topAnchor),
+            heroArtworkView.bottomAnchor.constraint(equalTo: avatarShadow.bottomAnchor),
+            heroArtworkView.leadingAnchor.constraint(equalTo: avatarShadow.leadingAnchor),
+            heroArtworkView.trailingAnchor.constraint(equalTo: avatarShadow.trailingAnchor),
+
+            nameLabel.topAnchor.constraint(equalTo: avatarShadow.bottomAnchor, constant: 14),
             nameLabel.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
             nameLabel.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
 
-            followButton.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 16),
-            followButton.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
-            followButton.widthAnchor.constraint(equalToConstant: 118),
-            followButton.heightAnchor.constraint(equalToConstant: 36),
+            metaSubtitleLabel.topAnchor.constraint(equalTo: nameLabel.bottomAnchor, constant: 4),
+            metaSubtitleLabel.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
 
-            shufflePlayButton.centerYAnchor.constraint(equalTo: followButton.centerYAnchor),
-            shufflePlayButton.leadingAnchor.constraint(equalTo: followButton.trailingAnchor, constant: 12),
-            shufflePlayButton.widthAnchor.constraint(equalToConstant: 144),
-            shufflePlayButton.heightAnchor.constraint(equalToConstant: 36)
+            followButton.topAnchor.constraint(equalTo: metaSubtitleLabel.bottomAnchor, constant: 14),
+            followButton.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
+            followButton.heightAnchor.constraint(equalToConstant: 32),
+
+            playFabButton.centerYAnchor.constraint(equalTo: followButton.centerYAnchor),
+            playFabButton.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
+            playFabButton.widthAnchor.constraint(equalToConstant: 52),
+            playFabButton.heightAnchor.constraint(equalToConstant: 52),
+
+            shuffleButton.centerYAnchor.constraint(equalTo: playFabButton.centerYAnchor),
+            shuffleButton.trailingAnchor.constraint(equalTo: playFabButton.leadingAnchor, constant: -14),
+            shuffleButton.widthAnchor.constraint(equalToConstant: 38),
+            shuffleButton.heightAnchor.constraint(equalToConstant: 38),
+
+            popularLabel.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
+            popularLabel.bottomAnchor.constraint(equalTo: header.bottomAnchor, constant: -8)
         ])
 
         updateFollowButton()
@@ -279,34 +394,49 @@ class ArtistViewController: UIViewController, UITableViewDelegate, UITableViewDa
         tableView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         tableView.delegate = self
         tableView.dataSource = self
+        tableView.register(SongRowCell.self, forCellReuseIdentifier: SongRowCell.reuseId)
+        tableView.rowHeight = 64
         tableView.tableHeaderView = header
-        tableView.contentInset = UIEdgeInsets(top: 0, left: 0, bottom: 90, right: 0)
+        FreqaTheme.configureTableView(tableView)
         view.addSubview(tableView)
 
         spinner.translatesAutoresizingMaskIntoConstraints = false
+        spinner.color = FreqaTheme.accent
         spinner.hidesWhenStopped = true
         view.addSubview(spinner)
         NSLayoutConstraint.activate([
             spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: 80)
         ])
     }
 
     private func updateFollowButton() {
         let following = LibraryStore.shared.isFollowingArtist(artistName)
         followButton.setTitle(following ? "Following" : "Follow", for: .normal)
-        followButton.setTitleColor(following ? .spotifyGreen : .label, for: .normal)
-        followButton.layer.borderColor = (following ? UIColor.spotifyGreen : UIColor.secondaryLabel).cgColor
+        followButton.setTitleColor(following ? FreqaTheme.accent : FreqaTheme.textPrimary, for: .normal)
+        followButton.backgroundColor = following ? FreqaTheme.accentSoft : .clear
+        followButton.layer.borderColor = (following ? FreqaTheme.accent : FreqaTheme.textSecondary.withAlphaComponent(0.5)).cgColor
     }
 
     @objc private func toggleFollow() {
         LibraryStore.shared.toggleFollowArtist(artistName)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        FreqaHaptics.light()
+        followButton.transform = CGAffineTransform(scaleX: 0.92, y: 0.92)
+        FreqaSpring.bouncy { self.followButton.transform = .identity }
         updateFollowButton()
+    }
+
+    @objc private func playTopTapped() {
+        guard let first = songs.first else { return }
+        FreqaHaptics.medium()
+        playFabButton.transform = CGAffineTransform(scaleX: 0.90, y: 0.90)
+        FreqaSpring.bouncy { self.playFabButton.transform = .identity }
+        HiddenPlayerManager.shared.play(song: first, inQueue: songs, contextName: artistName)
     }
 
     @objc private func shufflePlayTapped() {
         guard !songs.isEmpty else { return }
+        FreqaHaptics.light()
         let shuffled = songs.shuffled()
         HiddenPlayerManager.shared.play(song: shuffled[0], inQueue: shuffled, contextName: artistName)
     }
@@ -314,10 +444,35 @@ class ArtistViewController: UIViewController, UITableViewDelegate, UITableViewDa
     private func loadArtistSongs() {
         spinner.startAnimating()
         YouTubeManager.shared.searchMusic(query: "\(artistName) top songs") { [weak self] fetched in
-            self?.spinner.stopAnimating()
-            self?.songs = fetched
-            self?.tableView.reloadData()
+            guard let self = self else { return }
+            self.spinner.stopAnimating()
+            self.songs = fetched
+            let plays = LibraryStore.shared.listeningHistory.filter { $0.artist.caseInsensitiveCompare(self.artistName) == .orderedSame }.count
+            self.metaSubtitleLabel.text = plays > 0 ? "\(fetched.count) top tracks • \(plays) plays on Freqa" : "\(fetched.count) top tracks"
+            self.tableView.reloadData()
+
+            if let first = fetched.first {
+                ImageLoader.shared.fetchImage(song: first, size: 400) { [weak self] img in
+                    guard let self = self, let img = img else { return }
+                    UIView.transition(with: self.heroArtworkView, duration: 0.3, options: .transitionCrossDissolve) {
+                        self.heroArtworkView.image = img
+                    }
+                    ArtworkPaletteCache.shared.extract(from: img, cacheKey: "artist_\(self.artistName)") { [weak self] palette in
+                        guard let self = self else { return }
+                        self.heroWashLayer.colors = [
+                            palette.vibrant.withAlphaComponent(0.85).cgColor,
+                            palette.deep.withAlphaComponent(0.55).cgColor,
+                            FreqaTheme.canvas.cgColor
+                        ]
+                    }
+                }
+            }
         }
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        let showTitle = scrollView.contentOffset.y > 160
+        title = showTitle ? artistName : ""
     }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
@@ -325,22 +480,18 @@ class ArtistViewController: UIViewController, UITableViewDelegate, UITableViewDa
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-        let cell = tableView.dequeueReusableCell(withIdentifier: "ArtistSongCell") ?? UITableViewCell(style: .subtitle, reuseIdentifier: "ArtistSongCell")
+        let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
         let song = songs[indexPath.row]
-        cell.textLabel?.text = "\(indexPath.row + 1).  \(song.title)"
-        cell.textLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-        cell.detailTextLabel?.text = song.artist
-        cell.detailTextLabel?.textColor = .secondaryLabel
-        cell.accessoryType = .detailButton
+        cell.configure(with: song, isNowPlaying: HiddenPlayerManager.shared.currentSong?.id == song.id, trackNumber: indexPath.row + 1) { [weak self] in
+            guard let self = self else { return }
+            SongContextMenu.presentSongOptions(for: song, from: self)
+        }
         return cell
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+        FreqaHaptics.light()
         HiddenPlayerManager.shared.play(song: songs[indexPath.row], inQueue: songs, contextName: artistName)
-    }
-
-    func tableView(_ tableView: UITableView, accessoryButtonTappedForRowWith indexPath: IndexPath) {
-        SongContextMenu.presentSongOptions(for: songs[indexPath.row], from: self)
     }
 }

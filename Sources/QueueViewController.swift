@@ -1,6 +1,6 @@
 import UIKit
 
-/// Queue Manager with album artwork on the left and Spotify-style always-available
+/// Editorial Queue Manager with album artwork on the left and Spotify-style always-available
 /// drag handles (≡) on the right for BOTH "Next in Queue" and "Next From" sections.
 class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDataSource {
 
@@ -9,17 +9,18 @@ class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDat
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Queue"
-        view.backgroundColor = .systemGroupedBackground
+        view.backgroundColor = FreqaTheme.canvas
 
         navigationItem.leftBarButtonItem = UIBarButtonItem(barButtonSystemItem: .close, target: self, action: #selector(closeTapped))
         updateRightBarButtons()
 
         tableView.translatesAutoresizingMaskIntoConstraints = false
+        tableView.backgroundColor = FreqaTheme.canvas
+        tableView.separatorColor = FreqaTheme.separator
         tableView.delegate = self
         tableView.dataSource = self
         tableView.register(SongRowCell.self, forCellReuseIdentifier: SongRowCell.reuseId)
-        tableView.rowHeight = 64
-        // Always show right-side 3-line reorder grip handles (≡) without red delete circles
+        tableView.rowHeight = 66
         tableView.isEditing = true
         tableView.allowsSelectionDuringEditing = true
         view.addSubview(tableView)
@@ -41,7 +42,7 @@ class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDat
 
     private func updateRightBarButtons() {
         let clearBtn = UIBarButtonItem(title: "Clear", style: .plain, target: self, action: #selector(clearQueueTapped))
-        clearBtn.tintColor = .systemRed
+        clearBtn.tintColor = FreqaTheme.danger
         clearBtn.isEnabled = !HiddenPlayerManager.shared.upNextQueue.isEmpty
         navigationItem.rightBarButtonItem = clearBtn
     }
@@ -49,6 +50,7 @@ class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDat
     @objc private func closeTapped() { dismiss(animated: true) }
 
     @objc private func clearQueueTapped() {
+        FreqaHaptics.light()
         HiddenPlayerManager.shared.clearUpNextQueue()
         reloadQueue()
     }
@@ -77,6 +79,13 @@ class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDat
         }
     }
 
+    func tableView(_ tableView: UITableView, willDisplayHeaderView view: UIView, forSection section: Int) {
+        if let header = view as? UITableViewHeaderFooterView {
+            header.textLabel?.font = FreqaType.caption(11.5)
+            header.textLabel?.textColor = FreqaTheme.textSecondary
+        }
+    }
+
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         switch section {
         case 0: return HiddenPlayerManager.shared.currentSong == nil ? 0 : 1
@@ -89,6 +98,7 @@ class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDat
         switch indexPath.section {
         case 0:
             let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
+            cell.backgroundColor = FreqaTheme.surface
             if let song = HiddenPlayerManager.shared.currentSong {
                 cell.configure(with: song, isNowPlaying: true, showMoreButton: false)
                 cell.selectionStyle = .none
@@ -97,6 +107,7 @@ class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDat
 
         case 1:
             let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
+            cell.backgroundColor = FreqaTheme.surface
             let song = HiddenPlayerManager.shared.upNextQueue[indexPath.row]
             cell.configure(with: song, isNowPlaying: false, showMoreButton: false)
             return cell
@@ -105,21 +116,23 @@ class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDat
             let upcoming = upcomingContextSongs
             if upcoming.isEmpty {
                 let cell = tableView.dequeueReusableCell(withIdentifier: "EmptyQueueCell") ?? UITableViewCell(style: .default, reuseIdentifier: "EmptyQueueCell")
+                cell.backgroundColor = FreqaTheme.surface
                 cell.textLabel?.text = AudioSettingsManager.shared.isAutoplayEnabled ? "Autoplay will queue similar tracks" : "End of queue"
-                cell.textLabel?.textColor = .secondaryLabel
+                cell.textLabel?.font = FreqaType.subtitle(14)
+                cell.textLabel?.textColor = FreqaTheme.textSecondary
                 cell.imageView?.image = UIImage(systemName: "infinity")
-                cell.imageView?.tintColor = .secondaryLabel
+                cell.imageView?.tintColor = FreqaTheme.accent
                 cell.selectionStyle = .none
                 return cell
             }
             let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
+            cell.backgroundColor = FreqaTheme.surface
             let song = upcoming[indexPath.row]
             cell.configure(with: song, isNowPlaying: false, showMoreButton: false)
             return cell
         }
     }
 
-    // Hide red delete circles while keeping the right-side ≡ drag handles visible
     func tableView(_ tableView: UITableView, editingStyleForRowAt indexPath: IndexPath) -> UITableViewCell.EditingStyle {
         return .none
     }
@@ -154,7 +167,7 @@ class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDat
         } else if sourceIndexPath.section == 2 {
             HiddenPlayerManager.shared.moveInContextQueue(fromOffset: sourceIndexPath.row, toOffset: destinationIndexPath.row)
         }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        FreqaHaptics.light()
     }
 
     func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
@@ -173,6 +186,7 @@ class QueueViewController: UIViewController, UITableViewDelegate, UITableViewDat
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+        FreqaHaptics.light()
         if indexPath.section == 1 {
             let song = HiddenPlayerManager.shared.upNextQueue[indexPath.row]
             HiddenPlayerManager.shared.removeFromUpNext(at: indexPath.row)

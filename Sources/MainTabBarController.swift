@@ -2,7 +2,10 @@ import UIKit
 
 class MainTabBarController: UITabBarController {
 
-    let playerBar = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    // Floating Dynamic Artwork-Tinted Mini-Player (Spotify Encore craft)
+    private let playerShadowHost = UIView()
+    let playerBar = UIView()
+    private let playerGradient = CAGradientLayer()
     private let trackContentContainer = UIView()
     let coverImageView = UIImageView()
     private let miniEqView = AnimatedEqualizerView()
@@ -10,7 +13,14 @@ class MainTabBarController: UITabBarController {
     let artistLabel = UILabel()
     let likeButton = UIButton(type: .system)
     let playPauseButton = UIButton(type: .system)
-    let progressView = UIProgressView(progressViewStyle: .bar)
+    private let progressTrack = UIView()
+    private let progressFill = UIView()
+    private var progressFillWidthConstraint: NSLayoutConstraint!
+    private var currentProgressFraction: CGFloat = 0
+
+    // Bottom Gradient Scrim behind floating mini-player + tab bar
+    private let bottomScrim = UIView()
+    private let bottomScrimGradient = CAGradientLayer()
 
     // No / Low Connection Floating Banner
     private let connectionBanner = UIView()
@@ -23,11 +33,20 @@ class MainTabBarController: UITabBarController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        view.backgroundColor = FreqaTheme.canvas
         setupTabs()
+        setupBottomScrim()
         setupGlobalPlayerBar()
         setupConnectionBanner()
         setupObservers()
         updateConnectionBanner()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        playerGradient.frame = playerBar.bounds
+        bottomScrimGradient.frame = bottomScrim.bounds
+        updateProgressFillLayout()
     }
 
     deinit {
@@ -37,25 +56,41 @@ class MainTabBarController: UITabBarController {
     private func setupTabs() {
         let homeVC = HomeViewController()
         let homeNav = UINavigationController(rootViewController: homeVC)
-        homeNav.tabBarItem = UITabBarItem(title: "Home", image: UIImage(systemName: "house"), selectedImage: UIImage(systemName: "house.fill"))
+        homeNav.tabBarItem = UITabBarItem(
+            title: "Home",
+            image: UIImage(systemName: "house"),
+            selectedImage: UIImage(systemName: "house.fill")
+        )
 
         let searchVC = SearchViewController()
         let searchNav = UINavigationController(rootViewController: searchVC)
-        searchNav.tabBarItem = UITabBarItem(title: "Search", image: UIImage(systemName: "magnifyingglass"), selectedImage: UIImage(systemName: "magnifyingglass.circle.fill"))
+        searchNav.tabBarItem = UITabBarItem(
+            title: "Search",
+            image: UIImage(systemName: "magnifyingglass"),
+            selectedImage: UIImage(systemName: "magnifyingglass", withConfiguration: UIImage.SymbolConfiguration(weight: .heavy))
+        )
 
         let libraryVC = LibraryViewController()
         let libraryNav = UINavigationController(rootViewController: libraryVC)
-        libraryNav.tabBarItem = UITabBarItem(title: "Your Library", image: UIImage(systemName: "play.square.stack"), selectedImage: UIImage(systemName: "play.square.stack.fill"))
+        libraryNav.tabBarItem = UITabBarItem(
+            title: "Your Library",
+            image: UIImage(systemName: "books.vertical"),
+            selectedImage: UIImage(systemName: "books.vertical.fill")
+        )
 
         let settingsVC = SettingsViewController()
         let settingsNav = UINavigationController(rootViewController: settingsVC)
-        settingsNav.tabBarItem = UITabBarItem(title: "Settings", image: UIImage(systemName: "gearshape"), selectedImage: UIImage(systemName: "gearshape.fill"))
+        settingsNav.tabBarItem = UITabBarItem(
+            title: "Settings",
+            image: UIImage(systemName: "gearshape"),
+            selectedImage: UIImage(systemName: "gearshape.fill")
+        )
 
         viewControllers = [homeNav, searchNav, libraryNav, settingsNav]
-        tabBar.tintColor = .spotifyGreen
+        tabBar.tintColor = FreqaTheme.textPrimary
+        tabBar.unselectedItemTintColor = FreqaTheme.textSecondary
     }
 
-    /// Subtle spring icon bounce + light haptic whenever switching tabs
     override func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
         FreqaHaptics.select()
         guard let index = tabBar.items?.firstIndex(of: item) else { return }
@@ -63,16 +98,40 @@ class MainTabBarController: UITabBarController {
             .sorted { $0.frame.minX < $1.frame.minX }
         guard index < tabButtons.count else { return }
         let target = tabButtons[index]
-        target.transform = CGAffineTransform(scaleX: 0.86, y: 0.86)
+        target.transform = CGAffineTransform(scaleX: 0.88, y: 0.88)
         FreqaSpring.bouncy {
             target.transform = .identity
         }
+    }
+
+    private func setupBottomScrim() {
+        bottomScrim.translatesAutoresizingMaskIntoConstraints = false
+        bottomScrim.isUserInteractionEnabled = false
+        bottomScrimGradient.colors = [
+            UIColor.clear.cgColor,
+            UIColor.black.withAlphaComponent(0.32).cgColor,
+            UIColor.black.withAlphaComponent(0.62).cgColor
+        ]
+        bottomScrimGradient.locations = [0.0, 0.55, 1.0]
+        bottomScrim.layer.addSublayer(bottomScrimGradient)
+        view.insertSubview(bottomScrim, belowSubview: tabBar)
+
+        NSLayoutConstraint.activate([
+            bottomScrim.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bottomScrim.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bottomScrim.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            bottomScrim.topAnchor.constraint(equalTo: tabBar.topAnchor, constant: -82)
+        ])
     }
 
     private func setupConnectionBanner() {
         connectionBanner.translatesAutoresizingMaskIntoConstraints = false
         connectionBanner.layer.cornerRadius = 16
         connectionBanner.layer.cornerCurve = .continuous
+        connectionBanner.layer.shadowColor = UIColor.black.cgColor
+        connectionBanner.layer.shadowOpacity = 0.28
+        connectionBanner.layer.shadowOffset = CGSize(width: 0, height: 6)
+        connectionBanner.layer.shadowRadius = 12
         connectionBanner.isHidden = true
         connectionBanner.alpha = 0
         view.addSubview(connectionBanner)
@@ -82,7 +141,7 @@ class MainTabBarController: UITabBarController {
         connectionIcon.contentMode = .scaleAspectFit
 
         connectionLabel.translatesAutoresizingMaskIntoConstraints = false
-        connectionLabel.font = .systemFont(ofSize: 12, weight: .bold)
+        connectionLabel.font = FreqaType.caption(12)
         connectionLabel.textColor = .white
 
         let stack = UIStackView(arrangedSubviews: [connectionIcon, connectionLabel])
@@ -110,12 +169,12 @@ class MainTabBarController: UITabBarController {
         let status = NetworkMonitor.shared.currentStatus
         switch status {
         case .offline:
-            connectionBanner.backgroundColor = UIColor.systemRed.withAlphaComponent(0.92)
+            connectionBanner.backgroundColor = FreqaTheme.danger.withAlphaComponent(0.95)
             connectionIcon.image = UIImage(systemName: "wifi.slash")
-            connectionLabel.text = "No Internet Connection • Offline Mode"
+            connectionLabel.text = "Offline Mode • Showing Saved Music"
             showBanner(true)
         case .constrained:
-            connectionBanner.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.92)
+            connectionBanner.backgroundColor = FreqaTheme.warning.withAlphaComponent(0.95)
             connectionIcon.image = UIImage(systemName: "antenna.radiowaves.left.and.right.slash")
             connectionLabel.text = "Low Connection"
             showBanner(true)
@@ -143,47 +202,65 @@ class MainTabBarController: UITabBarController {
     }
 
     private func setupGlobalPlayerBar() {
+        playerShadowHost.translatesAutoresizingMaskIntoConstraints = false
+        playerShadowHost.isHidden = true
+        playerShadowHost.layer.shadowColor = UIColor.black.cgColor
+        playerShadowHost.layer.shadowOpacity = 0.42
+        playerShadowHost.layer.shadowOffset = CGSize(width: 0, height: 8)
+        playerShadowHost.layer.shadowRadius = 16
+        view.addSubview(playerShadowHost)
+
         playerBar.translatesAutoresizingMaskIntoConstraints = false
-        playerBar.isHidden = true
-        playerBar.layer.cornerRadius = 15
+        playerBar.backgroundColor = ArtworkPalette.fallback.primary
+        playerBar.layer.cornerRadius = 11
         playerBar.layer.cornerCurve = .continuous
         playerBar.layer.borderWidth = 0.5
-        playerBar.layer.borderColor = UIColor.label.withAlphaComponent(0.10).cgColor
+        playerBar.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
         playerBar.clipsToBounds = true
-        view.addSubview(playerBar)
+        playerShadowHost.addSubview(playerBar)
+
+        playerGradient.colors = [
+            ArtworkPalette.fallback.primary.cgColor,
+            ArtworkPalette.fallback.deep.cgColor
+        ]
+        playerGradient.startPoint = CGPoint(x: 0.0, y: 0.0)
+        playerGradient.endPoint = CGPoint(x: 1.0, y: 1.0)
+        playerBar.layer.insertSublayer(playerGradient, at: 0)
 
         let tapGesture = UITapGestureRecognizer(target: self, action: #selector(expandPlayer))
-        playerBar.contentView.addGestureRecognizer(tapGesture)
-        playerBar.contentView.isUserInteractionEnabled = true
+        playerBar.addGestureRecognizer(tapGesture)
+        playerBar.isUserInteractionEnabled = true
 
-        // Interactive finger-tracking pan gesture on the mini-player to scrub to next/previous track
         let panGesture = UIPanGestureRecognizer(target: self, action: #selector(handleMiniPan(_:)))
-        playerBar.contentView.addGestureRecognizer(panGesture)
+        playerBar.addGestureRecognizer(panGesture)
 
         trackContentContainer.translatesAutoresizingMaskIntoConstraints = false
         trackContentContainer.isUserInteractionEnabled = false
-        playerBar.contentView.addSubview(trackContentContainer)
+        playerBar.addSubview(trackContentContainer)
 
         coverImageView.translatesAutoresizingMaskIntoConstraints = false
         coverImageView.contentMode = .scaleAspectFill
-        coverImageView.layer.cornerRadius = 8
+        coverImageView.layer.cornerRadius = 6
         coverImageView.layer.cornerCurve = .continuous
         coverImageView.clipsToBounds = true
-        coverImageView.backgroundColor = .systemGray5
+        coverImageView.backgroundColor = UIColor.white.withAlphaComponent(0.12)
+        coverImageView.layer.borderWidth = 0.5
+        coverImageView.layer.borderColor = UIColor.white.withAlphaComponent(0.14).cgColor
         trackContentContainer.addSubview(coverImageView)
 
         nowPlayingLabel.translatesAutoresizingMaskIntoConstraints = false
-        nowPlayingLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        nowPlayingLabel.font = .systemFont(ofSize: 13.5, weight: .bold)
+        nowPlayingLabel.textColor = .white
         nowPlayingLabel.text = "Not Playing"
 
         miniEqView.translatesAutoresizingMaskIntoConstraints = false
-        miniEqView.barColor = .spotifyGreen
-        miniEqView.widthAnchor.constraint(equalToConstant: 12).isActive = true
-        miniEqView.heightAnchor.constraint(equalToConstant: 11).isActive = true
+        miniEqView.barColor = FreqaTheme.accent
+        miniEqView.widthAnchor.constraint(equalToConstant: 11).isActive = true
+        miniEqView.heightAnchor.constraint(equalToConstant: 10).isActive = true
 
         artistLabel.translatesAutoresizingMaskIntoConstraints = false
-        artistLabel.font = .systemFont(ofSize: 12, weight: .regular)
-        artistLabel.textColor = .secondaryLabel
+        artistLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        artistLabel.textColor = UIColor.white.withAlphaComponent(0.74)
         artistLabel.text = ""
 
         let subRow = UIStackView(arrangedSubviews: [miniEqView, artistLabel])
@@ -197,59 +274,101 @@ class MainTabBarController: UITabBarController {
         textStack.spacing = 2
         trackContentContainer.addSubview(textStack)
 
+        let heartCfg = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
         likeButton.translatesAutoresizingMaskIntoConstraints = false
-        likeButton.setImage(UIImage(systemName: "heart"), for: .normal)
-        likeButton.tintColor = .secondaryLabel
+        likeButton.setImage(UIImage(systemName: "heart", withConfiguration: heartCfg), for: .normal)
+        likeButton.tintColor = UIColor.white.withAlphaComponent(0.78)
         likeButton.addTarget(self, action: #selector(toggleLike), for: .touchUpInside)
-        playerBar.contentView.addSubview(likeButton)
+        playerBar.addSubview(likeButton)
 
+        let playCfg = UIImage.SymbolConfiguration(pointSize: 19, weight: .bold)
         playPauseButton.translatesAutoresizingMaskIntoConstraints = false
-        playPauseButton.setImage(UIImage(systemName: "pause.fill"), for: .normal)
-        playPauseButton.tintColor = .label
+        playPauseButton.setImage(UIImage(systemName: "pause.fill", withConfiguration: playCfg), for: .normal)
+        playPauseButton.tintColor = .white
         playPauseButton.addTarget(self, action: #selector(togglePlayPause), for: .touchUpInside)
-        playerBar.contentView.addSubview(playPauseButton)
+        playerBar.addSubview(playPauseButton)
 
-        progressView.translatesAutoresizingMaskIntoConstraints = false
-        progressView.tintColor = .spotifyGreen
-        progressView.trackTintColor = UIColor.label.withAlphaComponent(0.1)
-        progressView.progress = 0.0
-        playerBar.contentView.addSubview(progressView)
+        // Inset rounded Spotify-style hairline progress indicator along bottom
+        progressTrack.translatesAutoresizingMaskIntoConstraints = false
+        progressTrack.backgroundColor = UIColor.white.withAlphaComponent(0.22)
+        progressTrack.layer.cornerRadius = 1.25
+        progressTrack.clipsToBounds = true
+        playerBar.addSubview(progressTrack)
+
+        progressFill.translatesAutoresizingMaskIntoConstraints = false
+        progressFill.backgroundColor = .white
+        progressFill.layer.cornerRadius = 1.25
+        progressTrack.addSubview(progressFill)
+        progressFillWidthConstraint = progressFill.widthAnchor.constraint(equalToConstant: 0)
 
         NSLayoutConstraint.activate([
-            playerBar.bottomAnchor.constraint(equalTo: tabBar.topAnchor, constant: -8),
-            playerBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
-            playerBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
-            playerBar.heightAnchor.constraint(equalToConstant: 60),
+            playerShadowHost.bottomAnchor.constraint(equalTo: tabBar.topAnchor, constant: -8),
+            playerShadowHost.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            playerShadowHost.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            playerShadowHost.heightAnchor.constraint(equalToConstant: 58),
 
-            trackContentContainer.leadingAnchor.constraint(equalTo: playerBar.contentView.leadingAnchor),
-            trackContentContainer.topAnchor.constraint(equalTo: playerBar.contentView.topAnchor),
-            trackContentContainer.bottomAnchor.constraint(equalTo: playerBar.contentView.bottomAnchor),
+            playerBar.topAnchor.constraint(equalTo: playerShadowHost.topAnchor),
+            playerBar.bottomAnchor.constraint(equalTo: playerShadowHost.bottomAnchor),
+            playerBar.leadingAnchor.constraint(equalTo: playerShadowHost.leadingAnchor),
+            playerBar.trailingAnchor.constraint(equalTo: playerShadowHost.trailingAnchor),
+
+            trackContentContainer.leadingAnchor.constraint(equalTo: playerBar.leadingAnchor),
+            trackContentContainer.topAnchor.constraint(equalTo: playerBar.topAnchor),
+            trackContentContainer.bottomAnchor.constraint(equalTo: playerBar.bottomAnchor),
             trackContentContainer.trailingAnchor.constraint(equalTo: likeButton.leadingAnchor, constant: -4),
 
-            coverImageView.leadingAnchor.constraint(equalTo: trackContentContainer.leadingAnchor, constant: 9),
-            coverImageView.centerYAnchor.constraint(equalTo: trackContentContainer.centerYAnchor),
-            coverImageView.widthAnchor.constraint(equalToConstant: 44),
-            coverImageView.heightAnchor.constraint(equalToConstant: 44),
+            coverImageView.leadingAnchor.constraint(equalTo: trackContentContainer.leadingAnchor, constant: 8),
+            coverImageView.centerYAnchor.constraint(equalTo: trackContentContainer.centerYAnchor, constant: -1),
+            coverImageView.widthAnchor.constraint(equalToConstant: 42),
+            coverImageView.heightAnchor.constraint(equalToConstant: 42),
 
             textStack.leadingAnchor.constraint(equalTo: coverImageView.trailingAnchor, constant: 10),
-            textStack.centerYAnchor.constraint(equalTo: trackContentContainer.centerYAnchor),
+            textStack.centerYAnchor.constraint(equalTo: trackContentContainer.centerYAnchor, constant: -1),
             textStack.trailingAnchor.constraint(equalTo: trackContentContainer.trailingAnchor, constant: -4),
 
             likeButton.trailingAnchor.constraint(equalTo: playPauseButton.leadingAnchor, constant: -2),
-            likeButton.centerYAnchor.constraint(equalTo: playerBar.contentView.centerYAnchor),
+            likeButton.centerYAnchor.constraint(equalTo: playerBar.centerYAnchor, constant: -1),
             likeButton.widthAnchor.constraint(equalToConstant: 38),
             likeButton.heightAnchor.constraint(equalToConstant: 38),
 
-            playPauseButton.trailingAnchor.constraint(equalTo: playerBar.contentView.trailingAnchor, constant: -8),
-            playPauseButton.centerYAnchor.constraint(equalTo: playerBar.contentView.centerYAnchor),
+            playPauseButton.trailingAnchor.constraint(equalTo: playerBar.trailingAnchor, constant: -8),
+            playPauseButton.centerYAnchor.constraint(equalTo: playerBar.centerYAnchor, constant: -1),
             playPauseButton.widthAnchor.constraint(equalToConstant: 40),
             playPauseButton.heightAnchor.constraint(equalToConstant: 40),
 
-            progressView.bottomAnchor.constraint(equalTo: playerBar.contentView.bottomAnchor),
-            progressView.leadingAnchor.constraint(equalTo: playerBar.contentView.leadingAnchor),
-            progressView.trailingAnchor.constraint(equalTo: playerBar.contentView.trailingAnchor),
-            progressView.heightAnchor.constraint(equalToConstant: 2.5)
+            progressTrack.bottomAnchor.constraint(equalTo: playerBar.bottomAnchor, constant: -1.5),
+            progressTrack.leadingAnchor.constraint(equalTo: playerBar.leadingAnchor, constant: 10),
+            progressTrack.trailingAnchor.constraint(equalTo: playerBar.trailingAnchor, constant: -10),
+            progressTrack.heightAnchor.constraint(equalToConstant: 2.5),
+
+            progressFill.leadingAnchor.constraint(equalTo: progressTrack.leadingAnchor),
+            progressFill.topAnchor.constraint(equalTo: progressTrack.topAnchor),
+            progressFill.bottomAnchor.constraint(equalTo: progressTrack.bottomAnchor),
+            progressFillWidthConstraint
         ])
+    }
+
+    private func updateProgressFillLayout() {
+        let trackWidth = progressTrack.bounds.width
+        guard trackWidth > 0 else { return }
+        progressFillWidthConstraint.constant = trackWidth * currentProgressFraction
+    }
+
+    private func applyMiniPlayerPalette(_ palette: ArtworkPalette) {
+        let topColor = palette.primary
+        let bottomColor = palette.deep
+
+        let colorAnim = CABasicAnimation(keyPath: "colors")
+        colorAnim.fromValue = playerGradient.colors
+        colorAnim.toValue = [topColor.cgColor, bottomColor.cgColor]
+        colorAnim.duration = 0.45
+        colorAnim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        playerGradient.add(colorAnim, forKey: "paletteShift")
+        playerGradient.colors = [topColor.cgColor, bottomColor.cgColor]
+
+        UIView.animate(withDuration: 0.4) {
+            self.playerBar.backgroundColor = topColor
+        }
     }
 
     private func setupObservers() {
@@ -267,12 +386,12 @@ class MainTabBarController: UITabBarController {
         currentPlayingSong = song
 
         if isFirstShow {
-            playerBar.isHidden = false
-            playerBar.alpha = 0
-            playerBar.transform = CGAffineTransform(translationX: 0, y: 24).scaledBy(x: 0.96, y: 0.96)
+            playerShadowHost.isHidden = false
+            playerShadowHost.alpha = 0
+            playerShadowHost.transform = CGAffineTransform(translationX: 0, y: 24).scaledBy(x: 0.96, y: 0.96)
             FreqaSpring.fluid {
-                self.playerBar.alpha = 1
-                self.playerBar.transform = .identity
+                self.playerShadowHost.alpha = 1
+                self.playerShadowHost.transform = .identity
             }
         } else {
             let enterOffset: CGFloat = lastMiniSwipeDirection != 0 ? -lastMiniSwipeDirection * 36 : 20
@@ -287,13 +406,19 @@ class MainTabBarController: UITabBarController {
 
         nowPlayingLabel.text = song.title
         artistLabel.text = song.artist
-        progressView.progress = 0.0
+        currentProgressFraction = 0
+        updateProgressFillLayout()
         updatePlayButtonUI()
         updateLikeButtonUI()
-        ImageLoader.shared.fetchImage(song: song, size: 120) { [weak self] img in
+
+        ImageLoader.shared.fetchImage(song: song, size: 160) { [weak self] img in
             guard let self = self, self.currentPlayingSong?.id == song.id else { return }
-            UIView.transition(with: self.coverImageView, duration: 0.28, options: .transitionCrossDissolve) {
+            UIView.transition(with: self.coverImageView, duration: 0.26, options: .transitionCrossDissolve) {
                 self.coverImageView.image = img ?? UIImage(systemName: "music.note")
+            }
+            ArtworkPaletteCache.shared.extract(from: img, cacheKey: song.id) { [weak self] palette in
+                guard let self = self, self.currentPlayingSong?.id == song.id else { return }
+                self.applyMiniPlayerPalette(palette)
             }
         }
     }
@@ -301,17 +426,19 @@ class MainTabBarController: UITabBarController {
     @objc private func updatePlayButtonUI() {
         let playing = HiddenPlayerManager.shared.isPlaying
         let iconName = playing ? "pause.fill" : "play.fill"
+        let playCfg = UIImage.SymbolConfiguration(pointSize: 19, weight: .bold)
         miniEqView.setAnimating(playing)
-        UIView.transition(with: playPauseButton, duration: 0.18, options: .transitionCrossDissolve) {
-            self.playPauseButton.setImage(UIImage(systemName: iconName), for: .normal)
+        UIView.transition(with: playPauseButton, duration: 0.16, options: .transitionCrossDissolve) {
+            self.playPauseButton.setImage(UIImage(systemName: iconName, withConfiguration: playCfg), for: .normal)
         }
     }
 
     @objc private func updateLikeButtonUI() {
         guard let song = currentPlayingSong else { return }
         let liked = LibraryStore.shared.isLiked(song.id)
-        likeButton.setImage(UIImage(systemName: liked ? "heart.fill" : "heart"), for: .normal)
-        likeButton.tintColor = liked ? .spotifyGreen : .secondaryLabel
+        let cfg = UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)
+        likeButton.setImage(UIImage(systemName: liked ? "heart.fill" : "heart", withConfiguration: cfg), for: .normal)
+        likeButton.tintColor = liked ? FreqaTheme.accent : UIColor.white.withAlphaComponent(0.78)
     }
 
     @objc private func updateProgressUI(_ notification: Notification) {
@@ -319,8 +446,8 @@ class MainTabBarController: UITabBarController {
               let currentTime = timeData["currentTime"],
               let duration = timeData["duration"],
               duration > 0 else { return }
-        let progress = Float(min(1.0, max(0.0, currentTime / duration)))
-        progressView.setProgress(progress, animated: false)
+        currentProgressFraction = CGFloat(min(1.0, max(0.0, currentTime / duration)))
+        updateProgressFillLayout()
     }
 
     @objc private func toggleLike() {
@@ -348,7 +475,6 @@ class MainTabBarController: UITabBarController {
         let vx = gesture.velocity(in: playerBar).x
         switch gesture.state {
         case .changed:
-            // Rubber-banded finger tracking on the mini-player content
             let damped = tx * 0.62
             trackContentContainer.transform = CGAffineTransform(translationX: damped, y: 0)
             trackContentContainer.alpha = max(0.35, 1.0 - abs(tx) / 220.0)
@@ -385,8 +511,8 @@ class MainTabBarController: UITabBarController {
     @objc private func expandPlayer() {
         guard let song = currentPlayingSong else { return }
         FreqaHaptics.soft()
-        playerBar.transform = CGAffineTransform(scaleX: 0.97, y: 0.97)
-        FreqaSpring.snappy { self.playerBar.transform = .identity }
+        playerShadowHost.transform = CGAffineTransform(scaleX: 0.97, y: 0.97)
+        FreqaSpring.snappy { self.playerShadowHost.transform = .identity }
         let playerVC = PlayerViewController()
         playerVC.song = song
         playerVC.modalPresentationStyle = .pageSheet

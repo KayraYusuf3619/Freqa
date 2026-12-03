@@ -1,10 +1,12 @@
 import UIKit
 
-/// Reusable song row cell with 48x48 rounded album artwork, living equalizer badge when playing,
-/// tactile spring press feedback, status icon, and inline ••• menu button.
+/// Reusable flagship song row cell with crisp 48x48 artwork, optional track index number,
+/// living equalizer badge when playing, tactile press highlight, status badge, and ••• menu button.
 class SongRowCell: UITableViewCell {
     static let reuseId = "SongRowCell"
 
+    private let highlightBackdrop = UIView()
+    private let indexLabel = UILabel()
     private let artworkView = UIImageView()
     private let eqOverlay = UIView()
     private let eqView = AnimatedEqualizerView()
@@ -12,6 +14,8 @@ class SongRowCell: UITableViewCell {
     private let subtitleLabel = UILabel()
     private let badgeView = UIImageView()
     private let moreButton = UIButton(type: .system)
+
+    private var artworkLeadingConstraint: NSLayoutConstraint!
     var onMoreTapped: (() -> Void)?
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
@@ -22,34 +26,46 @@ class SongRowCell: UITableViewCell {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     private func setupUI() {
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
         selectionStyle = .none
 
+        highlightBackdrop.translatesAutoresizingMaskIntoConstraints = false
+        highlightBackdrop.backgroundColor = FreqaTheme.surfaceHighlight
+        highlightBackdrop.layer.cornerRadius = 10
+        highlightBackdrop.layer.cornerCurve = .continuous
+        highlightBackdrop.alpha = 0
+        contentView.addSubview(highlightBackdrop)
+
+        indexLabel.translatesAutoresizingMaskIntoConstraints = false
+        indexLabel.font = FreqaType.mono(13.5, weight: .semibold)
+        indexLabel.textColor = FreqaTheme.textSecondary
+        indexLabel.textAlignment = .center
+        indexLabel.isHidden = true
+        contentView.addSubview(indexLabel)
+
         artworkView.translatesAutoresizingMaskIntoConstraints = false
-        artworkView.contentMode = .scaleAspectFill
-        artworkView.layer.cornerRadius = 9
-        artworkView.layer.cornerCurve = .continuous
-        artworkView.clipsToBounds = true
-        artworkView.backgroundColor = .secondarySystemFill
-        artworkView.tintColor = .secondaryLabel
+        FreqaTheme.styleArtworkImageView(artworkView, radius: FreqaTheme.tileRadius)
+        artworkView.tintColor = FreqaTheme.textTertiary
         contentView.addSubview(artworkView)
 
         eqOverlay.translatesAutoresizingMaskIntoConstraints = false
-        eqOverlay.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        eqOverlay.backgroundColor = UIColor.black.withAlphaComponent(0.56)
         eqOverlay.isHidden = true
         artworkView.addSubview(eqOverlay)
 
         eqView.translatesAutoresizingMaskIntoConstraints = false
-        eqView.barColor = .spotifyGreen
+        eqView.barColor = FreqaTheme.accent
         eqOverlay.addSubview(eqView)
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-        titleLabel.textColor = .label
+        titleLabel.font = FreqaType.rowTitle(15.5)
+        titleLabel.textColor = FreqaTheme.textPrimary
         titleLabel.numberOfLines = 1
 
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        subtitleLabel.font = .systemFont(ofSize: 12, weight: .regular)
-        subtitleLabel.textColor = .secondaryLabel
+        subtitleLabel.font = FreqaType.subtitle(12.5)
+        subtitleLabel.textColor = FreqaTheme.textSecondary
         subtitleLabel.numberOfLines = 1
 
         badgeView.translatesAutoresizingMaskIntoConstraints = false
@@ -69,13 +85,25 @@ class SongRowCell: UITableViewCell {
         contentView.addSubview(textStack)
 
         moreButton.translatesAutoresizingMaskIntoConstraints = false
-        moreButton.setImage(UIImage(systemName: "ellipsis"), for: .normal)
-        moreButton.tintColor = .secondaryLabel
+        let dotsCfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        moreButton.setImage(UIImage(systemName: "ellipsis", withConfiguration: dotsCfg), for: .normal)
+        moreButton.tintColor = FreqaTheme.textSecondary
         moreButton.addTarget(self, action: #selector(morePressed), for: .touchUpInside)
         contentView.addSubview(moreButton)
 
+        artworkLeadingConstraint = artworkView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16)
+
         NSLayoutConstraint.activate([
-            artworkView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
+            highlightBackdrop.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 2),
+            highlightBackdrop.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -2),
+            highlightBackdrop.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 8),
+            highlightBackdrop.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
+
+            indexLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
+            indexLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            indexLabel.widthAnchor.constraint(equalToConstant: 24),
+
+            artworkLeadingConstraint,
             artworkView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             artworkView.widthAnchor.constraint(equalToConstant: 48),
             artworkView.heightAnchor.constraint(equalToConstant: 48),
@@ -98,16 +126,16 @@ class SongRowCell: UITableViewCell {
 
             moreButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
             moreButton.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-            moreButton.widthAnchor.constraint(equalToConstant: 36),
-            moreButton.heightAnchor.constraint(equalToConstant: 36)
+            moreButton.widthAnchor.constraint(equalToConstant: 38),
+            moreButton.heightAnchor.constraint(equalToConstant: 38)
         ])
     }
 
     override func setHighlighted(_ highlighted: Bool, animated: Bool) {
         super.setHighlighted(highlighted, animated: animated)
         FreqaSpring.snappy {
-            self.contentView.transform = highlighted ? CGAffineTransform(scaleX: 0.97, y: 0.97) : .identity
-            self.contentView.alpha = highlighted ? 0.78 : 1.0
+            self.highlightBackdrop.alpha = highlighted ? 0.85 : 0
+            self.contentView.transform = highlighted ? CGAffineTransform(scaleX: 0.98, y: 0.98) : .identity
         }
     }
 
@@ -117,15 +145,33 @@ class SongRowCell: UITableViewCell {
         artworkView.image = nil
         eqOverlay.isHidden = true
         eqView.setAnimating(false)
+        indexLabel.isHidden = true
+        artworkLeadingConstraint.constant = 16
+        highlightBackdrop.alpha = 0
         contentView.transform = .identity
-        contentView.alpha = 1.0
         onMoreTapped = nil
     }
 
-    func configure(with song: Song, isNowPlaying: Bool = false, showMoreButton: Bool = true, onMore: (() -> Void)? = nil) {
+    func configure(
+        with song: Song,
+        isNowPlaying: Bool = false,
+        showMoreButton: Bool = true,
+        trackNumber: Int? = nil,
+        onMore: (() -> Void)? = nil
+    ) {
         let activePlaying = isNowPlaying || (HiddenPlayerManager.shared.currentSong?.id == song.id)
         titleLabel.text = song.title
-        titleLabel.textColor = activePlaying ? .spotifyGreen : .label
+        titleLabel.textColor = activePlaying ? FreqaTheme.accent : FreqaTheme.textPrimary
+
+        if let num = trackNumber {
+            indexLabel.isHidden = false
+            indexLabel.text = "\(num)"
+            indexLabel.textColor = activePlaying ? FreqaTheme.accent : FreqaTheme.textSecondary
+            artworkLeadingConstraint.constant = 42
+        } else {
+            indexLabel.isHidden = true
+            artworkLeadingConstraint.constant = 16
+        }
 
         eqOverlay.isHidden = !activePlaying
         eqView.setAnimating(activePlaying && HiddenPlayerManager.shared.isPlaying)
@@ -141,11 +187,11 @@ class SongRowCell: UITableViewCell {
         if isDownloaded {
             badgeView.isHidden = false
             badgeView.image = UIImage(systemName: "arrow.down.circle.fill")
-            badgeView.tintColor = .spotifyGreen
+            badgeView.tintColor = FreqaTheme.accent
         } else if isLiked {
             badgeView.isHidden = false
             badgeView.image = UIImage(systemName: "heart.fill")
-            badgeView.tintColor = .spotifyGreen
+            badgeView.tintColor = FreqaTheme.accent
         } else {
             badgeView.isHidden = true
         }

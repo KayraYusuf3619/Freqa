@@ -9,7 +9,7 @@ class LoginViewController: UIViewController, WKNavigationDelegate {
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Sign In to YouTube Music"
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = FreqaTheme.canvas
         setupUI()
         loadLoginPage()
     }
@@ -17,7 +17,7 @@ class LoginViewController: UIViewController, WKNavigationDelegate {
     private func setupUI() {
         let topBar = UIView()
         topBar.translatesAutoresizingMaskIntoConstraints = false
-        topBar.backgroundColor = .secondarySystemBackground
+        topBar.backgroundColor = FreqaTheme.surface
         view.addSubview(topBar)
 
         closeButton.translatesAutoresizingMaskIntoConstraints = false

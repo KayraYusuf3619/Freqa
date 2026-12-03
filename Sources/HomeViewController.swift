@@ -22,36 +22,33 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
     private var remoteSections: [HomeFeedSection] = []
     private let refreshControl = UIRefreshControl()
 
+    // Dynamic ambient header wash synced to active / featured artwork
     private let ambientHeaderLayer = CAGradientLayer()
-    private let filterScroll = UIScrollView()
-    private let filterStack = UIStackView()
-    private var filterButtons: [UIButton] = []
+
+    // Spotify-style compact inline header: Brand Badge + Filter Pills + Utility Buttons
+    private let topBarContainer = UIView()
+    private let pillBar = FreqaPillBar(items: HomeFilter.allCases.map { $0.title }, horizontalInset: 0)
+    private let togetherButton = UIButton(type: .system)
+    private let statsButton = UIButton(type: .system)
+
     private var activeFilter: HomeFilter = .all
     private var animatedIndexPaths: Set<IndexPath> = []
 
     override func viewDidLoad() {
         super.viewDidLoad()
         title = greetingTitle()
-        view.backgroundColor = .systemBackground
-        navigationController?.navigationBar.prefersLargeTitles = true
+        view.backgroundColor = FreqaTheme.canvas
 
         setupAmbientHeader()
-
-        let statsBtn = UIBarButtonItem(image: UIImage(systemName: "chart.bar.fill"), style: .plain, target: self, action: #selector(openWrappedStats))
-        statsBtn.tintColor = .spotifyGreen
-        let togetherBtn = UIBarButtonItem(image: UIImage(systemName: "person.2.wave.2.fill"), style: .plain, target: self, action: #selector(openFreqaTogether))
-        togetherBtn.tintColor = .spotifyGreen
-        let refreshBtn = UIBarButtonItem(barButtonSystemItem: .refresh, target: self, action: #selector(loadFeed))
-        navigationItem.rightBarButtonItems = [refreshBtn, statsBtn, togetherBtn]
-
-        setupFilterBar()
+        setupTopBar()
         setupCollectionView()
         loadFeed()
 
         NotificationCenter.default.addObserver(self, selector: #selector(rebuildCombinedSections), name: .libraryUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(rebuildCombinedSections), name: .likedSongsUpdated, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(refreshPlayingIndicators), name: .nowPlayingUpdated, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleNowPlayingChanged), name: .nowPlayingUpdated, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(refreshPlayingIndicators), name: .playbackStateChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(updateTogetherBadge), name: FreqaTogetherManager.stateChangedNotification, object: nil)
     }
 
     deinit {
@@ -60,100 +57,129 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        ambientHeaderLayer.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: 320)
+        ambientHeaderLayer.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: 340)
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        title = greetingTitle()
+        navigationController?.setNavigationBarHidden(true, animated: animated)
         rebuildCombinedSections()
+        updateTogetherBadge()
+        syncAmbientWashFromCurrentTrack()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        if navigationController?.topViewController !== self {
+            navigationController?.setNavigationBarHidden(false, animated: animated)
+        }
     }
 
     private func setupAmbientHeader() {
         ambientHeaderLayer.colors = [
-            UIColor.spotifyGreen.withAlphaComponent(0.22).cgColor,
-            UIColor(hex: "123524").withAlphaComponent(0.08).cgColor,
+            ArtworkPalette.fallback.vibrant.withAlphaComponent(0.45).cgColor,
+            ArtworkPalette.fallback.deep.withAlphaComponent(0.18).cgColor,
             UIColor.clear.cgColor
         ]
         ambientHeaderLayer.locations = [0.0, 0.45, 1.0]
         ambientHeaderLayer.startPoint = CGPoint(x: 0.15, y: 0.0)
         ambientHeaderLayer.endPoint = CGPoint(x: 0.65, y: 1.0)
         view.layer.insertSublayer(ambientHeaderLayer, at: 0)
-
-        let breathe = CABasicAnimation(keyPath: "opacity")
-        breathe.fromValue = 0.72
-        breathe.toValue = 1.0
-        breathe.duration = 5.5
-        breathe.autoreverses = true
-        breathe.repeatCount = .infinity
-        breathe.isRemovedOnCompletion = false
-        ambientHeaderLayer.add(breathe, forKey: "homeAmbientBreathe")
     }
 
-    private func setupFilterBar() {
-        filterScroll.translatesAutoresizingMaskIntoConstraints = false
-        filterScroll.showsHorizontalScrollIndicator = false
-        filterScroll.alwaysBounceHorizontal = true
-        view.addSubview(filterScroll)
+    private func applyAmbientPalette(_ palette: ArtworkPalette) {
+        let newColors = [
+            palette.vibrant.withAlphaComponent(0.46).cgColor,
+            palette.deep.withAlphaComponent(0.18).cgColor,
+            UIColor.clear.cgColor
+        ]
+        let anim = CABasicAnimation(keyPath: "colors")
+        anim.fromValue = ambientHeaderLayer.colors
+        anim.toValue = newColors
+        anim.duration = 0.7
+        ambientHeaderLayer.add(anim, forKey: "homeAmbientShift")
+        ambientHeaderLayer.colors = newColors
+    }
 
-        filterStack.translatesAutoresizingMaskIntoConstraints = false
-        filterStack.axis = .horizontal
-        filterStack.spacing = 8
-        filterStack.alignment = .center
-        filterScroll.addSubview(filterStack)
-
-        for filter in HomeFilter.allCases {
-            let btn = UIButton(type: .system)
-            btn.tag = filter.rawValue
-            btn.setTitle(filter.title, for: .normal)
-            btn.titleLabel?.font = .systemFont(ofSize: 13, weight: .bold)
-            btn.layer.cornerRadius = 16
-            btn.layer.cornerCurve = .continuous
-            btn.contentEdgeInsets = UIEdgeInsets(top: 7, left: 16, bottom: 7, right: 16)
-            btn.addTarget(self, action: #selector(filterPillTapped(_:)), for: .touchUpInside)
-            filterStack.addArrangedSubview(btn)
-            filterButtons.append(btn)
+    private func syncAmbientWashFromCurrentTrack() {
+        let targetSong = HiddenPlayerManager.shared.currentSong ?? LibraryStore.shared.recentlyPlayed.first
+        guard let song = targetSong else { return }
+        if let cached = ArtworkPaletteCache.shared.cachedPalette(forKey: song.id) {
+            applyAmbientPalette(cached)
+            return
         }
-        updateFilterPillAppearance(animated: false)
+        ImageLoader.shared.fetchImage(song: song, size: 120) { [weak self] img in
+            ArtworkPaletteCache.shared.extract(from: img, cacheKey: song.id) { [weak self] palette in
+                self?.applyAmbientPalette(palette)
+            }
+        }
+    }
+
+    private func setupTopBar() {
+        topBarContainer.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(topBarContainer)
+
+        let brandBadge = FreqaArtworkFactory.brandAvatarView(size: 32)
+        let brandTap = UITapGestureRecognizer(target: self, action: #selector(openWrappedStats))
+        brandBadge.addGestureRecognizer(brandTap)
+        topBarContainer.addSubview(brandBadge)
+
+        pillBar.translatesAutoresizingMaskIntoConstraints = false
+        pillBar.onSelectionChanged = { [weak self] index in
+            guard let self = self, let filter = HomeFilter(rawValue: index) else { return }
+            self.activeFilter = filter
+            self.animatedIndexPaths.removeAll()
+            self.rebuildCombinedSections()
+        }
+        topBarContainer.addSubview(pillBar)
+
+        styleHeaderIconButton(togetherButton, icon: "person.2.wave.2.fill", action: #selector(openFreqaTogether))
+        styleHeaderIconButton(statsButton, icon: "chart.bar.fill", action: #selector(openWrappedStats))
+        topBarContainer.addSubview(togetherButton)
+        topBarContainer.addSubview(statsButton)
 
         NSLayoutConstraint.activate([
-            filterScroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
-            filterScroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            filterScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            filterScroll.heightAnchor.constraint(equalToConstant: 40),
+            topBarContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            topBarContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            topBarContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            topBarContainer.heightAnchor.constraint(equalToConstant: 40),
 
-            filterStack.topAnchor.constraint(equalTo: filterScroll.topAnchor),
-            filterStack.bottomAnchor.constraint(equalTo: filterScroll.bottomAnchor),
-            filterStack.leadingAnchor.constraint(equalTo: filterScroll.leadingAnchor, constant: 16),
-            filterStack.trailingAnchor.constraint(equalTo: filterScroll.trailingAnchor, constant: -16),
-            filterStack.heightAnchor.constraint(equalTo: filterScroll.heightAnchor)
+            brandBadge.leadingAnchor.constraint(equalTo: topBarContainer.leadingAnchor),
+            brandBadge.centerYAnchor.constraint(equalTo: topBarContainer.centerYAnchor),
+
+            statsButton.trailingAnchor.constraint(equalTo: topBarContainer.trailingAnchor),
+            statsButton.centerYAnchor.constraint(equalTo: topBarContainer.centerYAnchor),
+            statsButton.widthAnchor.constraint(equalToConstant: 34),
+            statsButton.heightAnchor.constraint(equalToConstant: 34),
+
+            togetherButton.trailingAnchor.constraint(equalTo: statsButton.leadingAnchor, constant: -8),
+            togetherButton.centerYAnchor.constraint(equalTo: topBarContainer.centerYAnchor),
+            togetherButton.widthAnchor.constraint(equalToConstant: 34),
+            togetherButton.heightAnchor.constraint(equalToConstant: 34),
+
+            pillBar.leadingAnchor.constraint(equalTo: brandBadge.trailingAnchor, constant: 10),
+            pillBar.trailingAnchor.constraint(equalTo: togetherButton.leadingAnchor, constant: -8),
+            pillBar.topAnchor.constraint(equalTo: topBarContainer.topAnchor),
+            pillBar.bottomAnchor.constraint(equalTo: topBarContainer.bottomAnchor)
         ])
     }
 
-    @objc private func filterPillTapped(_ sender: UIButton) {
-        guard let selected = HomeFilter(rawValue: sender.tag) else { return }
-        FreqaHaptics.select()
-        activeFilter = selected
-        sender.transform = CGAffineTransform(scaleX: 0.90, y: 0.90)
-        FreqaSpring.bouncy { sender.transform = .identity }
-        updateFilterPillAppearance(animated: true)
-        animatedIndexPaths.removeAll()
-        rebuildCombinedSections()
+    private func styleHeaderIconButton(_ button: UIButton, icon: String, action: Selector) {
+        button.translatesAutoresizingMaskIntoConstraints = false
+        let cfg = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+        button.setImage(UIImage(systemName: icon, withConfiguration: cfg), for: .normal)
+        button.tintColor = FreqaTheme.textPrimary
+        button.backgroundColor = FreqaTheme.surfaceElevated
+        button.layer.cornerRadius = 17
+        button.layer.borderWidth = 0.5
+        button.layer.borderColor = FreqaTheme.hairline.cgColor
+        button.addTarget(self, action: action, for: .touchUpInside)
     }
 
-    private func updateFilterPillAppearance(animated: Bool) {
-        let apply = {
-            for btn in self.filterButtons {
-                let isSelected = (btn.tag == self.activeFilter.rawValue)
-                btn.backgroundColor = isSelected ? .spotifyGreen : UIColor.secondarySystemFill
-                btn.setTitleColor(isSelected ? .black : .label, for: .normal)
-            }
-        }
-        if animated {
-            FreqaSpring.snappy(apply)
-        } else {
-            apply()
-        }
+    @objc private func updateTogetherBadge() {
+        let active = FreqaTogetherManager.shared.isActive
+        togetherButton.tintColor = active ? FreqaTheme.accent : FreqaTheme.textPrimary
+        togetherButton.backgroundColor = active ? FreqaTheme.accentSoft : FreqaTheme.surfaceElevated
     }
 
     private func greetingTitle() -> String {
@@ -179,7 +205,7 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
     }
 
     private func isQuickGridSection(_ sectionIndex: Int) -> Bool {
-        return activeFilter == .all && sectionIndex == 0 && feedSections.indices.contains(0) && feedSections[0].title == "Jump Back In" && feedSections[0].items.count >= 2
+        return activeFilter == .all && sectionIndex == 0 && feedSections.indices.contains(0) && feedSections[0].title == greetingTitle() && feedSections[0].items.count >= 2
     }
 
     private func isFeaturedSection(_ sectionIndex: Int) -> Bool {
@@ -191,27 +217,28 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
         let layout = UICollectionViewCompositionalLayout { [weak self] sectionIndex, _ in
             guard let self = self else { return nil }
 
-            let headerSize = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1.0), heightDimension: .estimated(34))
+            let headerSize = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1.0), heightDimension: .estimated(38))
             let header = NSCollectionLayoutBoundarySupplementaryItem(layoutSize: headerSize, elementKind: UICollectionView.elementKindSectionHeader, alignment: .top)
 
-            // 1. Spotify-style 2-column compact Quick-Access Grid for "Jump Back In"
+            // 1. Spotify Encore 2-column compact Quick-Access Grid
             if self.isQuickGridSection(sectionIndex) {
-                let itemSize = NSCollectionLayoutSize(widthDimension: .fractionalWidth(0.5), heightDimension: .absolute(60))
+                let itemSize = NSCollectionLayoutSize(widthDimension: .fractionalWidth(0.5), heightDimension: .absolute(58))
                 let item = NSCollectionLayoutItem(layoutSize: itemSize)
                 item.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4)
 
-                let groupSize = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1.0), heightDimension: .absolute(60))
+                let groupSize = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1.0), heightDimension: .absolute(58))
                 let group = NSCollectionLayoutGroup.horizontal(layoutSize: groupSize, subitem: item, count: 2)
 
                 let section = NSCollectionLayoutSection(group: group)
-                section.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 12, bottom: 18, trailing: 12)
+                section.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 12, bottom: 22, trailing: 12)
                 section.boundarySupplementaryItems = [header]
                 return section
             }
 
-            // 2. Featured Larger Editorial Cards
-            let cardWidth: CGFloat = self.isFeaturedSection(sectionIndex) ? 168 : 142
-            let cardHeight: CGFloat = self.isFeaturedSection(sectionIndex) ? 216 : 188
+            // 2. Editorial Horizontal Carousels (Featured Hero + Standard Shelves)
+            let isFeat = self.isFeaturedSection(sectionIndex)
+            let cardWidth: CGFloat = isFeat ? 164 : 146
+            let cardHeight: CGFloat = isFeat ? 216 : 196
 
             let itemSize = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1.0), heightDimension: .fractionalHeight(1.0))
             let item = NSCollectionLayoutItem(layoutSize: itemSize)
@@ -222,7 +249,7 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
 
             let section = NSCollectionLayoutSection(group: group)
             section.orthogonalScrollingBehavior = .continuousGroupLeadingBoundary
-            section.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 20, trailing: 10)
+            section.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 10, bottom: 24, trailing: 10)
             section.boundarySupplementaryItems = [header]
             return section
         }
@@ -230,10 +257,11 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         collectionView.backgroundColor = .clear
+        collectionView.showsVerticalScrollIndicator = false
         collectionView.delegate = self
         collectionView.dataSource = self
 
-        refreshControl.tintColor = .spotifyGreen
+        refreshControl.tintColor = FreqaTheme.accent
         refreshControl.addTarget(self, action: #selector(loadFeed), for: .valueChanged)
         collectionView.refreshControl = refreshControl
 
@@ -241,15 +269,20 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
         collectionView.register(HomeQuickGridCell.self, forCellWithReuseIdentifier: "HomeQuickGridCell")
         collectionView.register(SectionHeaderView.self, forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader, withReuseIdentifier: "SectionHeaderView")
 
-        collectionView.contentInset = UIEdgeInsets(top: 4, left: 0, bottom: 96, right: 0)
+        collectionView.contentInset = UIEdgeInsets(top: 6, left: 0, bottom: 112, right: 0)
         view.addSubview(collectionView)
 
         NSLayoutConstraint.activate([
-            collectionView.topAnchor.constraint(equalTo: filterScroll.bottomAnchor, constant: 6),
+            collectionView.topAnchor.constraint(equalTo: topBarContainer.bottomAnchor, constant: 6),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
+    }
+
+    @objc private func handleNowPlayingChanged() {
+        refreshPlayingIndicators()
+        syncAmbientWashFromCurrentTrack()
     }
 
     @objc private func refreshPlayingIndicators() {
@@ -271,7 +304,7 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
         switch activeFilter {
         case .all:
             if !recent.isEmpty {
-                combined.append(HomeFeedSection(title: "Jump Back In", items: Array(recent.prefix(6))))
+                combined.append(HomeFeedSection(title: greetingTitle(), items: Array(recent.prefix(8))))
             }
             if !liked.isEmpty {
                 combined.append(HomeFeedSection(title: "Your Liked Songs", items: Array(liked.prefix(15))))
@@ -292,7 +325,20 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
         }
 
         feedSections = combined
-        UIView.transition(with: collectionView, duration: 0.24, options: .transitionCrossDissolve) {
+        if combined.isEmpty {
+            let emptyMsg: (String, String, String)
+            switch activeFilter {
+            case .recent: emptyMsg = ("clock.arrow.circlepath", "No Recent Plays", "Songs you listen to will appear right here.")
+            case .liked: emptyMsg = ("heart", "No Liked Songs Yet", "Tap the heart on any track to save it to your collection.")
+            case .offline: emptyMsg = ("arrow.down.circle", "No Offline Downloads", "Download tracks or playlists to listen anywhere without Wi-Fi.")
+            case .all: emptyMsg = ("music.note", "Loading Your Mix", "Pull down to refresh your personalized recommendations.")
+            }
+            collectionView.backgroundView = FreqaEmptyStateView(icon: emptyMsg.0, title: emptyMsg.1, subtitle: emptyMsg.2)
+        } else {
+            collectionView.backgroundView = nil
+        }
+
+        UIView.transition(with: collectionView, duration: 0.22, options: .transitionCrossDissolve) {
             self.collectionView.reloadData()
         }
     }
@@ -357,8 +403,8 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
         guard !animatedIndexPaths.contains(indexPath) else { return }
         animatedIndexPaths.insert(indexPath)
         cell.alpha = 0
-        cell.transform = CGAffineTransform(translationX: 0, y: 14).scaledBy(x: 0.96, y: 0.96)
-        let delay = min(0.24, Double(indexPath.item % 6) * 0.035)
+        cell.transform = CGAffineTransform(translationX: 0, y: 12).scaledBy(x: 0.97, y: 0.97)
+        let delay = min(0.22, Double(indexPath.item % 6) * 0.03)
         FreqaSpring.fluid({
             cell.alpha = 1
             cell.transform = .identity
@@ -367,7 +413,8 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
 
     func collectionView(_ collectionView: UICollectionView, viewForSupplementaryElementOfKind kind: String, at indexPath: IndexPath) -> UICollectionReusableView {
         let header = collectionView.dequeueReusableSupplementaryView(ofKind: kind, withReuseIdentifier: "SectionHeaderView", for: indexPath) as! SectionHeaderView
-        header.titleLabel.text = feedSections[indexPath.section].title
+        let isGreeting = isQuickGridSection(indexPath.section)
+        header.configure(title: feedSections[indexPath.section].title, isPrimaryGreeting: isGreeting)
         return header
     }
 
@@ -412,7 +459,7 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
     }
 }
 
-/// Spotify-style 2-column compact quick-access tile for Home top grid
+/// Spotify Encore-inspired 2-column compact quick-access tile for Home top grid
 class HomeQuickGridCell: UICollectionViewCell {
     private let coverImageView = UIImageView()
     private let titleLabel = UILabel()
@@ -422,23 +469,26 @@ class HomeQuickGridCell: UICollectionViewCell {
     override var isHighlighted: Bool {
         didSet {
             FreqaSpring.snappy {
-                self.contentView.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.95, y: 0.95) : .identity
-                self.contentView.alpha = self.isHighlighted ? 0.82 : 1.0
+                self.contentView.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.96, y: 0.96) : .identity
+                self.contentView.backgroundColor = self.isHighlighted ? FreqaTheme.surfaceHighlight : FreqaTheme.surfaceElevated
             }
         }
     }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        contentView.backgroundColor = .secondarySystemFill
-        contentView.layer.cornerRadius = 10
+        contentView.backgroundColor = FreqaTheme.surfaceElevated
+        contentView.layer.cornerRadius = FreqaTheme.tileRadius
         contentView.layer.cornerCurve = .continuous
+        contentView.layer.borderWidth = 0.5
+        contentView.layer.borderColor = FreqaTheme.hairline.cgColor
         contentView.clipsToBounds = true
 
         coverImageView.translatesAutoresizingMaskIntoConstraints = false
         coverImageView.contentMode = .scaleAspectFill
         coverImageView.clipsToBounds = true
-        coverImageView.backgroundColor = .tertiarySystemFill
+        coverImageView.backgroundColor = FreqaTheme.surface
+        coverImageView.tintColor = FreqaTheme.textTertiary
         contentView.addSubview(coverImageView)
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -447,7 +497,7 @@ class HomeQuickGridCell: UICollectionViewCell {
         contentView.addSubview(titleLabel)
 
         eqView.translatesAutoresizingMaskIntoConstraints = false
-        eqView.barColor = .spotifyGreen
+        eqView.barColor = FreqaTheme.accent
         eqView.isHidden = true
         contentView.addSubview(eqView)
 
@@ -457,14 +507,14 @@ class HomeQuickGridCell: UICollectionViewCell {
             coverImageView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
             coverImageView.widthAnchor.constraint(equalTo: coverImageView.heightAnchor),
 
-            titleLabel.leadingAnchor.constraint(equalTo: coverImageView.trailingAnchor, constant: 8),
+            titleLabel.leadingAnchor.constraint(equalTo: coverImageView.trailingAnchor, constant: 9),
             titleLabel.trailingAnchor.constraint(equalTo: eqView.leadingAnchor, constant: -6),
             titleLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
 
-            eqView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -10),
+            eqView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
             eqView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-            eqView.widthAnchor.constraint(equalToConstant: 14),
-            eqView.heightAnchor.constraint(equalToConstant: 14)
+            eqView.widthAnchor.constraint(equalToConstant: 13),
+            eqView.heightAnchor.constraint(equalToConstant: 13)
         ])
     }
 
@@ -488,13 +538,13 @@ class HomeQuickGridCell: UICollectionViewCell {
 
     func refreshPlayingState() {
         let isCurrent = (songId != nil && HiddenPlayerManager.shared.currentSong?.id == songId)
-        titleLabel.textColor = isCurrent ? .spotifyGreen : .label
+        titleLabel.textColor = isCurrent ? FreqaTheme.accent : FreqaTheme.textPrimary
         eqView.isHidden = !isCurrent
         eqView.setAnimating(isCurrent && HiddenPlayerManager.shared.isPlaying)
     }
 }
 
-/// Editorial square album card with tactile spring highlight & Now Playing live equalizer badge
+/// Editorial square album card with crisp Encore geometry, hairline stroke, & active equalizer badge
 class HomeSongCell: UICollectionViewCell {
     let coverShadow = UIView()
     let coverImageView = UIImageView()
@@ -507,8 +557,8 @@ class HomeSongCell: UICollectionViewCell {
     override var isHighlighted: Bool {
         didSet {
             FreqaSpring.snappy {
-                self.contentView.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.94, y: 0.94) : .identity
-                self.coverImageView.alpha = self.isHighlighted ? 0.85 : 1.0
+                self.contentView.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.95, y: 0.95) : .identity
+                self.coverImageView.alpha = self.isHighlighted ? 0.84 : 1.0
             }
         }
     }
@@ -518,37 +568,37 @@ class HomeSongCell: UICollectionViewCell {
 
         coverShadow.translatesAutoresizingMaskIntoConstraints = false
         coverShadow.layer.shadowColor = UIColor.black.cgColor
-        coverShadow.layer.shadowOpacity = 0.24
+        coverShadow.layer.shadowOpacity = 0.28
         coverShadow.layer.shadowOffset = CGSize(width: 0, height: 6)
         coverShadow.layer.shadowRadius = 10
         contentView.addSubview(coverShadow)
 
         coverImageView.translatesAutoresizingMaskIntoConstraints = false
-        coverImageView.contentMode = .scaleAspectFill
-        coverImageView.layer.cornerRadius = 12
-        coverImageView.layer.cornerCurve = .continuous
-        coverImageView.clipsToBounds = true
-        coverImageView.backgroundColor = .systemGray6
+        FreqaTheme.styleArtworkImageView(coverImageView, radius: FreqaTheme.coverRadius)
+        coverImageView.tintColor = FreqaTheme.textTertiary
         coverShadow.addSubview(coverImageView)
 
         playingBadge.translatesAutoresizingMaskIntoConstraints = false
-        playingBadge.backgroundColor = UIColor.black.withAlphaComponent(0.72)
-        playingBadge.layer.cornerRadius = 13
+        playingBadge.backgroundColor = UIColor.black.withAlphaComponent(0.76)
+        playingBadge.layer.cornerRadius = 14
+        playingBadge.layer.borderWidth = 0.5
+        playingBadge.layer.borderColor = FreqaTheme.accent.withAlphaComponent(0.55).cgColor
         playingBadge.isHidden = true
         coverImageView.addSubview(playingBadge)
 
         eqView.translatesAutoresizingMaskIntoConstraints = false
-        eqView.barColor = .spotifyGreen
+        eqView.barColor = FreqaTheme.accent
         playingBadge.addSubview(eqView)
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        titleLabel.font = FreqaType.cardTitle(13.5)
+        titleLabel.textColor = FreqaTheme.textPrimary
         titleLabel.numberOfLines = 1
         contentView.addSubview(titleLabel)
 
         artistLabel.translatesAutoresizingMaskIntoConstraints = false
-        artistLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
-        artistLabel.textColor = .secondaryLabel
+        artistLabel.font = FreqaType.subtitle(12)
+        artistLabel.textColor = FreqaTheme.textSecondary
         artistLabel.numberOfLines = 1
         contentView.addSubview(artistLabel)
 
@@ -565,21 +615,21 @@ class HomeSongCell: UICollectionViewCell {
 
             playingBadge.trailingAnchor.constraint(equalTo: coverImageView.trailingAnchor, constant: -8),
             playingBadge.bottomAnchor.constraint(equalTo: coverImageView.bottomAnchor, constant: -8),
-            playingBadge.widthAnchor.constraint(equalToConstant: 26),
-            playingBadge.heightAnchor.constraint(equalToConstant: 26),
+            playingBadge.widthAnchor.constraint(equalToConstant: 28),
+            playingBadge.heightAnchor.constraint(equalToConstant: 28),
 
             eqView.centerXAnchor.constraint(equalTo: playingBadge.centerXAnchor),
             eqView.centerYAnchor.constraint(equalTo: playingBadge.centerYAnchor),
             eqView.widthAnchor.constraint(equalToConstant: 12),
             eqView.heightAnchor.constraint(equalToConstant: 12),
 
-            titleLabel.topAnchor.constraint(equalTo: coverShadow.bottomAnchor, constant: 8),
-            titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 2),
-            titleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -2),
+            titleLabel.topAnchor.constraint(equalTo: coverShadow.bottomAnchor, constant: 9),
+            titleLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 1),
+            titleLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -1),
 
             artistLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
-            artistLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 2),
-            artistLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -2)
+            artistLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 1),
+            artistLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -1)
         ])
     }
 
@@ -597,9 +647,9 @@ class HomeSongCell: UICollectionViewCell {
     func configure(with song: Song, isFeatured: Bool = false) {
         songId = song.id
         titleLabel.text = song.title
-        titleLabel.font = .systemFont(ofSize: isFeatured ? 14.5 : 13.5, weight: .semibold)
+        titleLabel.font = FreqaType.cardTitle(isFeatured ? 14.5 : 13.5)
         artistLabel.text = song.artist
-        coverImageView.layer.cornerRadius = isFeatured ? 14 : 11
+        coverImageView.layer.cornerRadius = isFeatured ? 10 : FreqaTheme.coverRadius
         refreshPlayingState()
         ImageLoader.shared.load(
             song: song,
@@ -611,7 +661,7 @@ class HomeSongCell: UICollectionViewCell {
 
     func refreshPlayingState() {
         let isCurrent = (songId != nil && HiddenPlayerManager.shared.currentSong?.id == songId)
-        titleLabel.textColor = isCurrent ? .spotifyGreen : .label
+        titleLabel.textColor = isCurrent ? FreqaTheme.accent : FreqaTheme.textPrimary
         playingBadge.isHidden = !isCurrent
         eqView.setAnimating(isCurrent && HiddenPlayerManager.shared.isPlaying)
     }
@@ -623,16 +673,22 @@ class SectionHeaderView: UICollectionReusableView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 21, weight: .heavy)
+        titleLabel.font = FreqaType.sectionTitle(21)
+        titleLabel.textColor = FreqaTheme.textPrimary
         addSubview(titleLabel)
 
         NSLayoutConstraint.activate([
             titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             titleLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2)
         ])
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func configure(title: String, isPrimaryGreeting: Bool = false) {
+        titleLabel.text = title
+        titleLabel.font = isPrimaryGreeting ? FreqaType.display(24) : FreqaType.sectionTitle(21)
+    }
 }

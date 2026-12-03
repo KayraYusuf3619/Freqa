@@ -5,7 +5,9 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let windowScene = (scene as? UIWindowScene) else { return }
+        FreqaTheme.configureGlobalAppearance()
         let window = UIWindow(windowScene: windowScene)
+        window.backgroundColor = FreqaTheme.canvas
         window.overrideUserInterfaceStyle = AudioSettingsManager.shared.preferredInterfaceStyle
         window.rootViewController = MainTabBarController()
         window.makeKeyAndVisible()

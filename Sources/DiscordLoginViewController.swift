@@ -13,7 +13,7 @@ class DiscordLoginViewController: UIViewController, WKNavigationDelegate, WKScri
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Connect Discord"
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = FreqaTheme.canvas
         setupUI()
         loadDiscordApp()
     }
@@ -21,7 +21,7 @@ class DiscordLoginViewController: UIViewController, WKNavigationDelegate, WKScri
     private func setupUI() {
         let topBar = UIView()
         topBar.translatesAutoresizingMaskIntoConstraints = false
-        topBar.backgroundColor = .secondarySystemBackground
+        topBar.backgroundColor = FreqaTheme.surface
         view.addSubview(topBar)
 
         closeButton.translatesAutoresizingMaskIntoConstraints = false
