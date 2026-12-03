@@ -235,7 +235,9 @@ class ArtistViewController: UIViewController, UITableViewDelegate, UITableViewDa
     private var songs: [Song] = []
     private let tableView = UITableView(frame: .zero, style: .plain)
 
+    private let heroBackdropView = UIView()
     private let heroWashLayer = CAGradientLayer()
+    private var heroBackdropTopConstraint: NSLayoutConstraint!
     private let heroArtworkView = UIImageView()
     private let metaSubtitleLabel = UILabel()
     private let followButton = UIButton(type: .system)
@@ -252,15 +254,51 @@ class ArtistViewController: UIViewController, UITableViewDelegate, UITableViewDa
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = ""
+        navigationItem.title = ""
         view.backgroundColor = FreqaTheme.canvas
         navigationItem.largeTitleDisplayMode = .never
+
+        let transparentBar = UINavigationBarAppearance()
+        transparentBar.configureWithTransparentBackground()
+        transparentBar.backgroundColor = .clear
+        transparentBar.shadowColor = .clear
+        transparentBar.titleTextAttributes = [.foregroundColor: FreqaTheme.textPrimary, .font: UIFont.systemFont(ofSize: 17, weight: .bold)]
+        navigationItem.scrollEdgeAppearance = transparentBar
+
         if navigationController?.viewControllers.first == self {
             navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .close, target: self, action: #selector(closeSelf))
         }
+        setupHeroBackdrop()
         setupHeaderAndTable()
         loadArtistSongs()
         NotificationCenter.default.addObserver(self, selector: #selector(refreshNowPlaying), name: .nowPlayingUpdated, object: nil)
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        heroWashLayer.frame = heroBackdropView.bounds
+    }
+
+    private func setupHeroBackdrop() {
+        heroBackdropView.translatesAutoresizingMaskIntoConstraints = false
+        heroBackdropView.isUserInteractionEnabled = false
+        view.addSubview(heroBackdropView)
+
+        heroWashLayer.colors = [
+            ArtworkPalette.fallback.vibrant.withAlphaComponent(0.92).cgColor,
+            ArtworkPalette.fallback.deep.withAlphaComponent(0.55).cgColor,
+            FreqaTheme.canvas.cgColor
+        ]
+        heroWashLayer.locations = [0.0, 0.56, 1.0]
+        heroBackdropView.layer.addSublayer(heroWashLayer)
+
+        heroBackdropTopConstraint = heroBackdropView.topAnchor.constraint(equalTo: view.topAnchor)
+        NSLayoutConstraint.activate([
+            heroBackdropTopConstraint,
+            heroBackdropView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            heroBackdropView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            heroBackdropView.heightAnchor.constraint(equalToConstant: 410)
+        ])
     }
 
     deinit {
@@ -273,15 +311,6 @@ class ArtistViewController: UIViewController, UITableViewDelegate, UITableViewDa
     private func setupHeaderAndTable() {
         let header = UIView(frame: CGRect(x: 0, y: 0, width: view.bounds.width, height: 292))
         header.backgroundColor = .clear
-
-        heroWashLayer.frame = header.bounds
-        heroWashLayer.colors = [
-            ArtworkPalette.fallback.vibrant.withAlphaComponent(0.75).cgColor,
-            ArtworkPalette.fallback.deep.withAlphaComponent(0.45).cgColor,
-            FreqaTheme.canvas.cgColor
-        ]
-        heroWashLayer.locations = [0.0, 0.55, 1.0]
-        header.layer.insertSublayer(heroWashLayer, at: 0)
 
         let avatarShadow = UIView()
         avatarShadow.translatesAutoresizingMaskIntoConstraints = false
@@ -471,8 +500,10 @@ class ArtistViewController: UIViewController, UITableViewDelegate, UITableViewDa
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        let showTitle = scrollView.contentOffset.y > 160
-        title = showTitle ? artistName : ""
+        let scrolled = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+        heroBackdropTopConstraint.constant = min(0, -scrolled * 0.78)
+        heroBackdropView.alpha = max(0.0, min(1.0, 1.0 - (scrolled / 300.0)))
+        navigationItem.title = scrolled > 150 ? artistName : ""
     }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {

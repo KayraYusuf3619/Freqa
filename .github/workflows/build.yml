@@ -49,10 +49,10 @@ jobs:
       run: |
         RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
         if [ "${{ job.status }}" = "success" ]; then
-          curl -sS -H "Title: Freqa v3.3 IPA Ready" \
+          curl -sS -H "Title: Freqa v3.3.1 IPA Ready" \
             -H "Tags: musical_note,white_check_mark" \
             -H "Click: ${RUN_URL}" \
-            -d "Freqa iOS IPA build succeeded! Tap to open GitHub Actions and download Freqa-IPA." \
+            -d "Freqa v3.3.1 (fast playback, fixed downloads, persistent sort, full-bleed hero & animated lyrics) IPA ready!" \
             "https://ntfy.sh/freqa-bildirim-gemini-3619" || true
         else
           curl -sS -H "Title: Freqa Build Failed" \

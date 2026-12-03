@@ -1333,25 +1333,59 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
         for (i, line) in inlineLyrics.enumerated() {
             if currentTime >= line.timeInSeconds { active = i } else { break }
         }
-        if active == inlineLyricIndex && inlineLyricIndex >= 0 { return }
+        let lineChanged = (active != inlineLyricIndex)
         inlineLyricIndex = active
 
         let endIdx = min(inlineLyrics.count, active + 4)
         let attr = NSMutableAttributedString()
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 4
+
         for idx in active..<endIdx {
             let isCurrent = (idx == active)
-            let lineText = inlineLyrics[idx].text + (idx < endIdx - 1 ? "\n" : "")
-            attr.append(NSAttributedString(string: lineText, attributes: [
-                .font: UIFont.systemFont(ofSize: isCurrent ? 20 : 17, weight: isCurrent ? .heavy : .semibold),
-                .foregroundColor: isCurrent ? UIColor.white : UIColor.white.withAlphaComponent(0.55)
-            ]))
+            let suffix = idx < endIdx - 1 ? "\n" : ""
+            if isCurrent {
+                let line = inlineLyrics[idx]
+                let nextStart = (idx + 1 < inlineLyrics.count) ? inlineLyrics[idx + 1].timeInSeconds : (line.timeInSeconds + max(3.0, line.duration))
+                let words = line.text.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                let span = max(0.8, (nextStart - line.timeInSeconds) * 0.88)
+                let progress = min(1.0, max(0.0, (currentTime - line.timeInSeconds) / span))
+                if words.count > 1 && line.timeInSeconds > 0 {
+                    let wordFloat = progress * Double(words.count)
+                    for (wIdx, word) in words.enumerated() {
+                        let wp = max(0.0, min(1.0, wordFloat - Double(wIdx)))
+                        let a = CGFloat(0.48 + 0.52 * wp)
+                        let tail = (wIdx < words.count - 1) ? " " : suffix
+                        attr.append(NSAttributedString(string: word + tail, attributes: [
+                            .font: UIFont.systemFont(ofSize: 21, weight: .heavy),
+                            .foregroundColor: UIColor.white.withAlphaComponent(a),
+                            .paragraphStyle: para
+                        ]))
+                    }
+                } else {
+                    attr.append(NSAttributedString(string: line.text + suffix, attributes: [
+                        .font: UIFont.systemFont(ofSize: 21, weight: .heavy),
+                        .foregroundColor: UIColor.white,
+                        .paragraphStyle: para
+                    ]))
+                }
+            } else {
+                let alpha: CGFloat = (idx == active + 1) ? 0.56 : 0.34
+                attr.append(NSAttributedString(string: inlineLyrics[idx].text + suffix, attributes: [
+                    .font: UIFont.systemFont(ofSize: 17, weight: .bold),
+                    .foregroundColor: UIColor.white.withAlphaComponent(alpha),
+                    .paragraphStyle: para
+                ]))
+            }
         }
         inlineLyricsLabel.attributedText = attr
-        inlineLyricsLabel.transform = CGAffineTransform(translationX: 0, y: 10)
-        inlineLyricsLabel.alpha = 0.25
-        FreqaSpring.snappy {
-            self.inlineLyricsLabel.transform = .identity
-            self.inlineLyricsLabel.alpha = 1.0
+        if lineChanged {
+            inlineLyricsLabel.transform = CGAffineTransform(translationX: 0, y: 12)
+            inlineLyricsLabel.alpha = 0.25
+            FreqaSpring.snappy {
+                self.inlineLyricsLabel.transform = .identity
+                self.inlineLyricsLabel.alpha = 1.0
+            }
         }
     }
 

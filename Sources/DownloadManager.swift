@@ -12,32 +12,33 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
     private var downloadedIdSet: Set<String> = []
     private let cacheLock = NSLock()
     private let transcodeQueue = DispatchQueue(label: "com.freqa.download.transcode", qos: .userInitiated)
+    private let hlsQueue = DispatchQueue(label: "com.freqa.download.hls", qos: .userInitiated)
 
     private lazy var downloadSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.httpMaximumConnectionsPerHost = 2
         config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 180
+        config.timeoutIntervalForResource = 240
         return URLSession(configuration: config, delegate: self, delegateQueue: .main)
     }()
 
-    private lazy var resolveSession: URLSession = {
+    private lazy var segmentSession: URLSession = {
         let config = URLSessionConfiguration.default
-        config.httpMaximumConnectionsPerHost = 3
-        config.timeoutIntervalForRequest = 10
-        config.urlCache = nil
+        config.httpMaximumConnectionsPerHost = 4
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 120
         return URLSession(configuration: config)
     }()
 
-    // Managed concurrent queue (2 active downloads at a time with gentle pacing so bulk playlists never get 403-throttled)
+    // Managed concurrent queue (2 active downloads at a time)
     private let maxConcurrentDownloads = 2
     private var queuedItems: [(song: Song, format: DownloadAudioFormat)] = []
-    private var activeDownloads: [URLSessionTask: Song] = [:]
+    private var activeDownloads: [URLSessionTask: (song: Song, stream: ResolvedAudioStream)] = [:]
     private var activeResolveIds: Set<String> = []
+    private var activeCustomDownloadIds: Set<String> = []
     private var requestedFormats: [String: DownloadAudioFormat] = [:]
-    private var clientAttemptIndex: [String: Int] = [:]
+    private var retryCounts: [String: Int] = [:]
     private var activeDownloadSongIds: Set<String> = []
-    private var pendingSongWaitingForStream: Song?
     private(set) var isDownloadQueuePaused: Bool = false
     private(set) var batchCompletedCount: Int = 0
     private(set) var batchFailedCount: Int = 0
@@ -49,71 +50,9 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
     var onProgressUpdate: ((String, Double) -> Void)?
     var onDownloadComplete: ((Song) -> Void)?
 
-    private struct InnerTubeClient {
-        let name: String
-        let ua: String
-        let clientDict: [String: Any]
-    }
-
-    private let resolveClients: [InnerTubeClient] = [
-        InnerTubeClient(
-            name: "ANDROID_VR",
-            ua: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            clientDict: [
-                "clientName": "ANDROID_VR",
-                "clientVersion": "1.65.10",
-                "deviceMake": "Oculus",
-                "deviceModel": "Quest 3",
-                "osName": "Android",
-                "osVersion": "12L",
-                "hl": "en",
-                "gl": "US"
-            ]
-        ),
-        InnerTubeClient(
-            name: "IOS_20",
-            ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-            clientDict: [
-                "clientName": "IOS",
-                "clientVersion": "20.10.4",
-                "deviceMake": "Apple",
-                "deviceModel": "iPhone16,2",
-                "osName": "iPhone",
-                "osVersion": "18.3.2.22D82",
-                "hl": "en",
-                "gl": "US"
-            ]
-        ),
-        InnerTubeClient(
-            name: "IOS_19",
-            ua: "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)",
-            clientDict: [
-                "clientName": "IOS",
-                "clientVersion": "19.45.4",
-                "deviceMake": "Apple",
-                "deviceModel": "iPhone16,2",
-                "osName": "iPhone",
-                "osVersion": "17.5.1.21F90",
-                "hl": "en",
-                "gl": "US"
-            ]
-        ),
-        InnerTubeClient(
-            name: "TV_EMBED",
-            ua: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
-            clientDict: [
-                "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                "clientVersion": "2.0",
-                "hl": "en",
-                "gl": "US"
-            ]
-        )
-    ]
-
     override init() {
         super.init()
         reloadCacheFromDisk()
-        NotificationCenter.default.addObserver(self, selector: #selector(handleStreamResolved(_:)), name: .streamURLResolved, object: nil)
     }
 
     private func notifyQueueStateChanged() {
@@ -143,13 +82,13 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
     func cancelAllDownloads() {
         isDownloadQueuePaused = false
         queuedItems.removeAll()
-        pendingSongWaitingForStream = nil
         let tasks = Array(activeDownloads.keys)
         activeDownloads.removeAll()
         activeResolveIds.removeAll()
+        activeCustomDownloadIds.removeAll()
         activeDownloadSongIds.removeAll()
         requestedFormats.removeAll()
-        clientAttemptIndex.removeAll()
+        retryCounts.removeAll()
         batchCompletedCount = 0
         batchFailedCount = 0
         for task in tasks {
@@ -351,7 +290,7 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
     }
 
     func isDownloading(_ songId: String) -> Bool {
-        return activeDownloadSongIds.contains(songId) || pendingSongWaitingForStream?.id == songId
+        return activeDownloadSongIds.contains(songId)
     }
 
     func localFileURL(for songId: String) -> URL? {
@@ -405,7 +344,7 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         }
         let chosenFormat = format ?? AudioSettingsManager.shared.defaultDownloadFormat ?? .m4a
         requestedFormats[song.id] = chosenFormat
-        clientAttemptIndex[song.id] = 0
+        retryCounts[song.id] = 0
         activeDownloadSongIds.insert(song.id)
         queuedItems.append((song: song, format: chosenFormat))
         NotificationCenter.default.post(name: .downloadStarted, object: song.id)
@@ -422,7 +361,7 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         }
         for song in songs where !isSongDownloaded(song.id) && !isDownloading(song.id) && !song.isLocalImport {
             requestedFormats[song.id] = chosenFormat
-            clientAttemptIndex[song.id] = 0
+            retryCounts[song.id] = 0
             activeDownloadSongIds.insert(song.id)
             queuedItems.append((song: song, format: chosenFormat))
         }
@@ -432,7 +371,7 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
 
     private func pumpDownloadQueue() {
         guard !isDownloadQueuePaused else { return }
-        while (activeDownloads.count + activeResolveIds.count) < maxConcurrentDownloads, !queuedItems.isEmpty {
+        while (activeDownloads.count + activeResolveIds.count + activeCustomDownloadIds.count) < maxConcurrentDownloads, !queuedItems.isEmpty {
             let next = queuedItems.removeFirst()
             beginSingleDownload(song: next.song)
         }
@@ -440,15 +379,266 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
 
     private func beginSingleDownload(song: Song) {
         guard activeDownloadSongIds.contains(song.id) else { return }
-        let attempt = clientAttemptIndex[song.id] ?? 0
+
+        // 1. Instant reuse if currently playing song has a verified stream + full headers!
+        let attempt = retryCounts[song.id] ?? 0
         if attempt == 0,
            HiddenPlayerManager.shared.currentSong?.id == song.id,
-           let liveStreamURL = HiddenPlayerManager.shared.currentStreamURL {
-            startDownloadTask(for: song, streamURL: liveStreamURL, userAgent: HiddenPlayerManager.shared.currentStreamUserAgent)
+           let liveURL = HiddenPlayerManager.shared.currentStreamURL {
+            let headers = HiddenPlayerManager.shared.currentStreamHeaders.isEmpty
+                ? ["User-Agent": HiddenPlayerManager.shared.currentStreamUserAgent]
+                : HiddenPlayerManager.shared.currentStreamHeaders
+            let isHLS = liveURL.absoluteString.contains(".m3u8") || liveURL.absoluteString.contains("hls_")
+            let stream = ResolvedAudioStream(
+                url: liveURL,
+                headers: headers,
+                contentLength: 0,
+                isHLS: isHLS,
+                isAudioOnly: liveURL.absoluteString.contains("mime=audio"),
+                sourceName: "LIVE_PLAYER",
+                resolvedAt: Date()
+            )
+            executeDownload(for: song, stream: stream)
             return
         }
+
+        // 2. Resolve verified stream via StreamResolver (verified InnerTube + warm BotGuard WebView fallback!)
         activeResolveIds.insert(song.id)
-        resolveStreamWithClient(for: song, clientIndex: attempt)
+        if attempt > 0 {
+            StreamResolver.shared.invalidateCache(for: song.id)
+        }
+        StreamResolver.shared.resolveStream(for: song.id, preferNonHLS: true) { [weak self] resolved in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                self.activeResolveIds.remove(song.id)
+                guard self.activeDownloadSongIds.contains(song.id) else {
+                    self.pumpDownloadQueue()
+                    return
+                }
+                guard let stream = resolved else {
+                    self.retryOrFailDownload(for: song)
+                    return
+                }
+                self.executeDownload(for: song, stream: stream)
+            }
+        }
+    }
+
+    private func executeDownload(for song: Song, stream: ResolvedAudioStream) {
+        guard activeDownloadSongIds.contains(song.id) else { return }
+        if stream.isHLS {
+            downloadHLSStream(for: song, stream: stream)
+            return
+        }
+        startDirectDownloadTask(for: song, stream: stream)
+    }
+
+    private func startDirectDownloadTask(for song: Song, stream: ResolvedAudioStream) {
+        DispatchQueue.main.async {
+            guard self.activeDownloadSongIds.contains(song.id) else { return }
+            var request = URLRequest(url: stream.url)
+            for (k, v) in stream.headers {
+                request.setValue(v, forHTTPHeaderField: k)
+            }
+            // Supply open-ended Range header so YouTube's googlevideo.com accepts partial/full transfers cleanly
+            if request.value(forHTTPHeaderField: "Range") == nil {
+                request.setValue("bytes=0-", forHTTPHeaderField: "Range")
+            }
+            let task = self.downloadSession.downloadTask(with: request)
+            self.activeDownloads[task] = (song: song, stream: stream)
+            if !self.isDownloadQueuePaused {
+                task.resume()
+            }
+        }
+    }
+
+    // MARK: - Chunked Range Fallback + HLS (.m3u8) Audio Downloader
+
+    private func downloadHLSStream(for song: Song, stream: ResolvedAudioStream) {
+        activeCustomDownloadIds.insert(song.id)
+        hlsQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.fetchText(url: stream.url, headers: stream.headers) { masterText in
+                guard let masterText = masterText else {
+                    self.finishCustomDownloadFailure(for: song)
+                    return
+                }
+
+                // Pick audio-only playlist if present, otherwise lowest-bandwidth variant
+                let mediaURL = self.pickMediaPlaylistURL(from: masterText, baseURL: stream.url) ?? stream.url
+                let processMediaPlaylist: (String?) -> Void = { mediaText in
+                    guard let mediaText = mediaText else {
+                        self.finishCustomDownloadFailure(for: song)
+                        return
+                    }
+                    let segments = self.parseSegmentURLs(from: mediaText, baseURL: mediaURL)
+                    guard !segments.isEmpty else {
+                        self.finishCustomDownloadFailure(for: song)
+                        return
+                    }
+                    let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(song.id)_hls_\(UUID().uuidString.prefix(6)).ts")
+                    FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+                    guard let handle = try? FileHandle(forWritingTo: tempURL) else {
+                        self.finishCustomDownloadFailure(for: song)
+                        return
+                    }
+
+                    self.downloadSegmentsSequentially(
+                        song: song,
+                        segments: segments,
+                        headers: stream.headers,
+                        index: 0,
+                        fileHandle: handle,
+                        tempURL: tempURL,
+                        stream: stream
+                    )
+                }
+
+                if mediaURL == stream.url && masterText.contains("#EXTINF:") {
+                    processMediaPlaylist(masterText)
+                } else {
+                    self.fetchText(url: mediaURL, headers: stream.headers, completion: processMediaPlaylist)
+                }
+            }
+        }
+    }
+
+    private func downloadSegmentsSequentially(
+        song: Song,
+        segments: [URL],
+        headers: [String: String],
+        index: Int,
+        fileHandle: FileHandle,
+        tempURL: URL,
+        stream: ResolvedAudioStream
+    ) {
+        guard activeDownloadSongIds.contains(song.id) else {
+            try? fileHandle.close()
+            try? FileManager.default.removeItem(at: tempURL)
+            DispatchQueue.main.async {
+                self.activeCustomDownloadIds.remove(song.id)
+                self.pumpDownloadQueue()
+            }
+            return
+        }
+
+        if index >= segments.count {
+            try? fileHandle.close()
+            let size = (try? FileManager.default.attributesOfItem(atPath: tempURL.path)[.size] as? UInt64) ?? 0
+            DispatchQueue.main.async {
+                self.activeCustomDownloadIds.remove(song.id)
+                if size > 25_000 {
+                    self.finalizeDownloadedTempFile(tempRawURL: tempURL, song: song, stream: stream)
+                } else {
+                    try? FileManager.default.removeItem(at: tempURL)
+                    self.retryOrFailDownload(for: song)
+                }
+            }
+            return
+        }
+
+        var req = URLRequest(url: segments[index])
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+
+        segmentSession.dataTask(with: req) { [weak self] data, response, error in
+            guard let self = self else { return }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 200
+            guard error == nil, (200...299).contains(status), let data = data, !data.isEmpty else {
+                try? fileHandle.close()
+                try? FileManager.default.removeItem(at: tempURL)
+                self.finishCustomDownloadFailure(for: song)
+                return
+            }
+            fileHandle.write(data)
+            let progress = Double(index + 1) / Double(segments.count)
+            DispatchQueue.main.async {
+                self.onProgressUpdate?(song.id, progress)
+                NotificationCenter.default.post(name: .downloadProgress, object: nil, userInfo: ["songId": song.id, "progress": progress])
+            }
+            self.downloadSegmentsSequentially(
+                song: song,
+                segments: segments,
+                headers: headers,
+                index: index + 1,
+                fileHandle: fileHandle,
+                tempURL: tempURL,
+                stream: stream
+            )
+        }.resume()
+    }
+
+    private func finishCustomDownloadFailure(for song: Song) {
+        DispatchQueue.main.async {
+            self.activeCustomDownloadIds.remove(song.id)
+            self.retryOrFailDownload(for: song)
+        }
+    }
+
+    private func fetchText(url: URL, headers: [String: String], completion: @escaping (String?) -> Void) {
+        var req = URLRequest(url: url)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        segmentSession.dataTask(with: req) { data, response, error in
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 200
+            guard error == nil, (200...299).contains(code), let data = data, let text = String(data: data, encoding: .utf8) else {
+                completion(nil)
+                return
+            }
+            completion(text)
+        }.resume()
+    }
+
+    private func pickMediaPlaylistURL(from master: String, baseURL: URL) -> URL? {
+        let lines = master.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        // 1. Prefer dedicated AUDIO rendition
+        for line in lines where line.hasPrefix("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO") {
+            if let uriRange = line.range(of: "URI=\""),
+               let endQuote = line[uriRange.upperBound...].firstIndex(of: "\"") {
+                let raw = String(line[uriRange.upperBound..<endQuote])
+                if let resolved = URL(string: raw, relativeTo: baseURL)?.absoluteURL {
+                    return resolved
+                }
+            }
+        }
+        // 2. Fallback: lowest-bandwidth stream variant
+        var candidates: [(bw: Int, url: URL)] = []
+        var pendingBW: Int?
+        for line in lines {
+            if line.hasPrefix("#EXT-X-STREAM-INF:") {
+                if let bwRange = line.range(of: "BANDWIDTH=") {
+                    let tail = line[bwRange.upperBound...]
+                    let digits = tail.prefix { $0.isNumber }
+                    pendingBW = Int(digits) ?? 999_999
+                } else {
+                    pendingBW = 999_999
+                }
+            } else if let bw = pendingBW, !line.isEmpty, !line.hasPrefix("#") {
+                if let u = URL(string: line, relativeTo: baseURL)?.absoluteURL {
+                    candidates.append((bw, u))
+                }
+                pendingBW = nil
+            }
+        }
+        return candidates.sorted { $0.bw < $1.bw }.first?.url
+    }
+
+    private func parseSegmentURLs(from playlist: String, baseURL: URL) -> [URL] {
+        var urls: [URL] = []
+        let lines = playlist.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        for line in lines {
+            if line.hasPrefix("#EXT-X-MAP:"),
+               let uriRange = line.range(of: "URI=\""),
+               let endQuote = line[uriRange.upperBound...].firstIndex(of: "\"") {
+                let raw = String(line[uriRange.upperBound..<endQuote])
+                if let u = URL(string: raw, relativeTo: baseURL)?.absoluteURL {
+                    urls.append(u)
+                }
+            } else if !line.isEmpty && !line.hasPrefix("#") {
+                if let u = URL(string: line, relativeTo: baseURL)?.absoluteURL {
+                    urls.append(u)
+                }
+            }
+        }
+        return urls
     }
 
     private func retryOrFailDownload(for song: Song) {
@@ -458,14 +648,13 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
                 self.pumpDownloadQueue()
                 return
             }
-            let nextAttempt = (self.clientAttemptIndex[song.id] ?? 0) + 1
-            if nextAttempt < self.resolveClients.count {
-                self.clientAttemptIndex[song.id] = nextAttempt
-                // Gentle 0.45s backoff before trying the next InnerTube client
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            let nextAttempt = (self.retryCounts[song.id] ?? 0) + 1
+            if nextAttempt <= 2 {
+                self.retryCounts[song.id] = nextAttempt
+                StreamResolver.shared.invalidateCache(for: song.id)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                     guard let self = self, self.activeDownloadSongIds.contains(song.id), !self.isDownloadQueuePaused else { return }
-                    self.activeResolveIds.insert(song.id)
-                    self.resolveStreamWithClient(for: song, clientIndex: nextAttempt)
+                    self.beginSingleDownload(song: song)
                 }
             } else {
                 self.failDownload(songId: song.id)
@@ -473,104 +662,13 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    @objc private func handleStreamResolved(_ notification: Notification) {
-        guard let url = notification.object as? URL,
-              let pending = pendingSongWaitingForStream,
-              HiddenPlayerManager.shared.currentSong?.id == pending.id else { return }
-        pendingSongWaitingForStream = nil
-        startDownloadTask(for: pending, streamURL: url, userAgent: HiddenPlayerManager.shared.currentStreamUserAgent)
-    }
-
-    private func startDownloadTask(for song: Song, streamURL: URL, userAgent: String) {
-        DispatchQueue.main.async {
-            guard self.activeDownloadSongIds.contains(song.id) else { return }
-            var request = URLRequest(url: streamURL)
-            request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-            let task = self.downloadSession.downloadTask(with: request)
-            self.activeDownloads[task] = song
-            if !self.isDownloadQueuePaused {
-                task.resume()
-            }
-        }
-    }
-
-    private func resolveStreamWithClient(for song: Song, clientIndex: Int) {
-        guard clientIndex < resolveClients.count,
-              let url = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
-            failDownload(songId: song.id)
-            return
-        }
-        let client = resolveClients[clientIndex]
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 10.0
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(client.ua, forHTTPHeaderField: "User-Agent")
-
-        let payload: [String: Any] = [
-            "videoId": song.id,
-            "context": ["client": client.clientDict],
-            "contentCheckOk": true,
-            "racyCheckOk": true
-        ]
-        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-
-        resolveSession.dataTask(with: request) { [weak self] data, _, _ in
-            guard let self = self else { return }
-            DispatchQueue.main.async {
-                self.activeResolveIds.remove(song.id)
-                guard self.activeDownloadSongIds.contains(song.id) else {
-                    self.pumpDownloadQueue()
-                    return
-                }
-                guard let data = data,
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let streamingData = json["streamingData"] as? [String: Any] else {
-                    self.retryOrFailDownload(for: song)
-                    return
-                }
-
-                let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] ?? []
-                let muxed = streamingData["formats"] as? [[String: Any]] ?? []
-                let allFormats = adaptive + muxed
-                let preferredItags: [Int] = AudioSettingsManager.shared.audioQuality == "Low" ? [139, 140, 18] : [140, 141, 139, 18]
-
-                var matchedURL: URL?
-                for itag in preferredItags {
-                    if let match = allFormats.first(where: { ($0["itag"] as? Int) == itag }),
-                       let urlStr = match["url"] as? String,
-                       let streamURL = URL(string: urlStr) {
-                        matchedURL = streamURL
-                        break
-                    }
-                }
-                // Fallback: any direct audio/mp4 format with a URL
-                if matchedURL == nil {
-                    if let anyAudio = adaptive.first(where: {
-                        let mime = ($0["mimeType"] as? String ?? "").lowercased()
-                        return mime.contains("audio/mp4") && ($0["url"] as? String)?.isEmpty == false
-                    }),
-                       let urlStr = anyAudio["url"] as? String,
-                       let streamURL = URL(string: urlStr) {
-                        matchedURL = streamURL
-                    }
-                }
-
-                if let streamURL = matchedURL {
-                    self.startDownloadTask(for: song, streamURL: streamURL, userAgent: client.ua)
-                } else {
-                    self.retryOrFailDownload(for: song)
-                }
-            }
-        }.resume()
-    }
-
     private func failDownload(songId: String) {
         DispatchQueue.main.async {
             self.activeResolveIds.remove(songId)
+            self.activeCustomDownloadIds.remove(songId)
             self.activeDownloadSongIds.remove(songId)
             self.requestedFormats.removeValue(forKey: songId)
-            self.clientAttemptIndex.removeValue(forKey: songId)
+            self.retryCounts.removeValue(forKey: songId)
             self.batchFailedCount += 1
             NotificationCenter.default.post(name: .downloadFailed, object: songId)
             self.notifyQueueStateChanged()
@@ -578,7 +676,47 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         }
     }
 
-    // MARK: - Universal AVAssetReader Audio Transcoding (FLAC / WAV / ALAC) & Custom Folder Export
+    // MARK: - Universal Audio Extraction & Transcoding (M4A / FLAC / WAV / ALAC)
+
+    private func extractCleanM4AIfNeeded(from sourceURL: URL, to destinationURL: URL, isAudioOnly: Bool, completion: @escaping (Bool) -> Void) {
+        if isAudioOnly {
+            do {
+                if FileManager.default.fileExists(atPath: destinationURL.path) {
+                    try FileManager.default.removeItem(at: destinationURL)
+                }
+                try FileManager.default.moveItem(at: sourceURL, to: destinationURL)
+                completion(true)
+            } catch {
+                completion(false)
+            }
+            return
+        }
+
+        // Strip video track from muxed MP4/TS into compact pure M4A audio!
+        let asset = AVURLAsset(url: sourceURL)
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            // Fallback: keep raw playable file
+            try? FileManager.default.removeItem(at: destinationURL)
+            let ok = (try? FileManager.default.moveItem(at: sourceURL, to: destinationURL)) != nil
+            completion(ok)
+            return
+        }
+        try? FileManager.default.removeItem(at: destinationURL)
+        exporter.outputURL = destinationURL
+        exporter.outputFileType = .m4a
+        exporter.exportAsynchronously {
+            if exporter.status == .completed {
+                try? FileManager.default.removeItem(at: sourceURL)
+                completion(true)
+            } else {
+                // Fallback: move raw container directly (still playable by AVPlayer!)
+                try? FileManager.default.removeItem(at: destinationURL)
+                let ok = (try? FileManager.default.moveItem(at: sourceURL, to: destinationURL)) != nil
+                completion(ok)
+            }
+        }
+    }
+
     private func transcodeAudio(from sourceURL: URL, to destinationURL: URL, format: DownloadAudioFormat) throws {
         if FileManager.default.fileExists(atPath: destinationURL.path) {
             try FileManager.default.removeItem(at: destinationURL)
@@ -588,7 +726,6 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
             return
         }
 
-        // First extract pure audio PCM via AVAssetReader (works even on muxed itag 18 MP4 video+audio files!)
         let asset = AVURLAsset(url: sourceURL)
         guard let audioTrack = asset.tracks(withMediaType: .audio).first else {
             throw NSError(domain: "FreqaDownload", code: -2, userInfo: [NSLocalizedDescriptionKey: "No audio track found"])
@@ -640,7 +777,7 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
             guard let sampleBuffer = readerOutput.copyNextSampleBuffer() else { break }
             guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
             let byteCount = CMBlockBufferGetDataLength(blockBuffer)
-            let frameCount = AVAudioFrameCount(byteCount / 4) // 2 channels * 2 bytes (Int16)
+            let frameCount = AVAudioFrameCount(byteCount / 4)
             guard frameCount > 0,
                   let pcmBuffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: frameCount) else { continue }
             pcmBuffer.frameLength = frameCount
@@ -669,23 +806,82 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         try? FileManager.default.copyItem(at: fileURL, to: targetURL)
     }
 
+    private func finalizeDownloadedTempFile(tempRawURL: URL, song originalSong: Song, stream: ResolvedAudioStream) {
+        var song = originalSong
+        let targetFormat = requestedFormats[song.id] ?? .m4a
+        let ext = targetFormat.fileExtension
+        let finalFileName = targetFormat == .alac ? "\(song.id)_alac.m4a" : "\(song.id).\(ext)"
+        let destinationURL = getDocumentsDirectory().appendingPathComponent(finalFileName)
+
+        let finishSuccess = {
+            self.exportToCustomFolderIfConfigured(fileURL: destinationURL, song: song, format: targetFormat)
+            DispatchQueue.main.async {
+                self.activeDownloadSongIds.remove(song.id)
+                self.requestedFormats.removeValue(forKey: song.id)
+                self.retryCounts.removeValue(forKey: song.id)
+                self.batchCompletedCount += 1
+
+                song.isDownloaded = true
+                song.localFilePath = finalFileName
+                song.addedAt = Date()
+
+                var currentSongs = self.getDownloadedSongs()
+                currentSongs.removeAll { $0.id == song.id }
+                currentSongs.insert(song, at: 0)
+                self.saveRegistry(currentSongs)
+
+                self.cacheOfflineMetadata(for: song)
+                self.onDownloadComplete?(song)
+                NotificationCenter.default.post(name: .downloadCompleted, object: song)
+                self.notifyQueueStateChanged()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    self?.pumpDownloadQueue()
+                }
+            }
+        }
+
+        transcodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            if targetFormat == .m4a {
+                self.extractCleanM4AIfNeeded(from: tempRawURL, to: destinationURL, isAudioOnly: stream.isAudioOnly) { ok in
+                    if ok {
+                        finishSuccess()
+                    } else {
+                        try? FileManager.default.removeItem(at: tempRawURL)
+                        self.retryOrFailDownload(for: song)
+                    }
+                }
+            } else {
+                do {
+                    try self.transcodeAudio(from: tempRawURL, to: destinationURL, format: targetFormat)
+                    try? FileManager.default.removeItem(at: tempRawURL)
+                    finishSuccess()
+                } catch {
+                    try? FileManager.default.removeItem(at: tempRawURL)
+                    self.retryOrFailDownload(for: song)
+                }
+            }
+        }
+    }
+
     // MARK: - URLSessionDownloadDelegate
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        guard let song = activeDownloads[downloadTask], totalBytesExpectedToWrite > 0 else { return }
+        guard let entry = activeDownloads[downloadTask], totalBytesExpectedToWrite > 0 else { return }
         let progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
-        onProgressUpdate?(song.id, progress)
+        onProgressUpdate?(entry.song.id, progress)
         NotificationCenter.default.post(
             name: .downloadProgress,
             object: nil,
-            userInfo: ["songId": song.id, "progress": progress]
+            userInfo: ["songId": entry.song.id, "progress": progress]
         )
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        guard var song = activeDownloads[downloadTask] else { return }
+        guard let entry = activeDownloads[downloadTask] else { return }
         activeDownloads[downloadTask] = nil
+        let song = entry.song
+        let stream = entry.stream
 
-        // Strict HTTP status + minimum file size validation (prevents 403/empty files from silently skipping or corrupting!)
         let statusCode = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 200
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: location.path)[.size] as? UInt64) ?? 0
         if !(200...299).contains(statusCode) || fileSize < 25_000 {
@@ -693,8 +889,8 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
             return
         }
 
-        let targetFormat = requestedFormats[song.id] ?? .m4a
-        let tempRawURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(song.id)_raw_\(UUID().uuidString.prefix(6)).m4a")
+        let rawExt = stream.isAudioOnly ? "m4a" : "mp4"
+        let tempRawURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(song.id)_raw_\(UUID().uuidString.prefix(6)).\(rawExt)")
         do {
             try FileManager.default.moveItem(at: location, to: tempRawURL)
         } catch {
@@ -702,63 +898,16 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
             return
         }
 
-        let ext = targetFormat.fileExtension
-        let finalFileName = targetFormat == .alac ? "\(song.id)_alac.m4a" : "\(song.id).\(ext)"
-        let destinationURL = getDocumentsDirectory().appendingPathComponent(finalFileName)
-
-        transcodeQueue.async { [weak self] in
-            guard let self = self else { return }
-            do {
-                if FileManager.default.fileExists(atPath: destinationURL.path) {
-                    try FileManager.default.removeItem(at: destinationURL)
-                }
-                if targetFormat == .m4a {
-                    try FileManager.default.moveItem(at: tempRawURL, to: destinationURL)
-                } else {
-                    try self.transcodeAudio(from: tempRawURL, to: destinationURL, format: targetFormat)
-                    try? FileManager.default.removeItem(at: tempRawURL)
-                }
-
-                self.exportToCustomFolderIfConfigured(fileURL: destinationURL, song: song, format: targetFormat)
-
-                DispatchQueue.main.async {
-                    self.activeDownloadSongIds.remove(song.id)
-                    self.requestedFormats.removeValue(forKey: song.id)
-                    self.clientAttemptIndex.removeValue(forKey: song.id)
-                    self.batchCompletedCount += 1
-
-                    song.isDownloaded = true
-                    song.localFilePath = finalFileName
-                    song.addedAt = Date()
-
-                    var currentSongs = self.getDownloadedSongs()
-                    currentSongs.removeAll { $0.id == song.id }
-                    currentSongs.insert(song, at: 0)
-                    self.saveRegistry(currentSongs)
-
-                    self.cacheOfflineMetadata(for: song)
-                    self.onDownloadComplete?(song)
-                    NotificationCenter.default.post(name: .downloadCompleted, object: song)
-                    self.notifyQueueStateChanged()
-                    // Small pacing delay before launching next track so YouTube doesn't throttle bulk queues
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                        self?.pumpDownloadQueue()
-                    }
-                }
-            } catch {
-                try? FileManager.default.removeItem(at: tempRawURL)
-                self.retryOrFailDownload(for: song)
-            }
-        }
+        finalizeDownloadedTempFile(tempRawURL: tempRawURL, song: song, stream: stream)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error = error, let song = activeDownloads[task] else { return }
+        guard let error = error, let entry = activeDownloads[task] else { return }
         activeDownloads[task] = nil
         if (error as NSError).code == NSURLErrorCancelled {
             return
         }
-        retryOrFailDownload(for: song)
+        retryOrFailDownload(for: entry.song)
     }
 
     func deleteDownload(for song: Song) {

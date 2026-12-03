@@ -29,6 +29,7 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         title = "Your Library"
         view.backgroundColor = FreqaTheme.canvas
         navigationController?.navigationBar.prefersLargeTitles = true
+        sortOption = LibraryStore.shared.librarySortOption
 
         setupNavButtons()
         setupSearch()
@@ -99,6 +100,7 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
             let prefix = opt == sortOption ? "✓ " : ""
             sheet.addAction(UIAlertAction(title: "\(prefix)\(opt.title)", style: .default) { [weak self] _ in
                 self?.sortOption = opt
+                LibraryStore.shared.librarySortOption = opt
                 self?.updateSortBarLabel()
                 self?.reloadTableAndEmptyState()
             })
@@ -733,7 +735,9 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
     private var sortOption: LibrarySortOption = .recent
     let tableView = UITableView()
 
+    private let heroBackdropView = UIView()
     private let heroWashLayer = CAGradientLayer()
+    private var heroBackdropTopConstraint: NSLayoutConstraint!
     private let headerCoverImageView = UIImageView()
     private let headerTitleLabel = UILabel()
     private let headerCountLabel = UILabel()
@@ -742,11 +746,24 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = ""
+        navigationItem.title = ""
         view.backgroundColor = FreqaTheme.canvas
         navigationItem.largeTitleDisplayMode = .never
 
+        // Transparent scroll-edge navigation bar so hero artwork color flows seamlessly behind status bar & Dynamic Island!
+        let transparentBar = UINavigationBarAppearance()
+        transparentBar.configureWithTransparentBackground()
+        transparentBar.backgroundColor = .clear
+        transparentBar.shadowColor = .clear
+        transparentBar.titleTextAttributes = [.foregroundColor: FreqaTheme.textPrimary, .font: UIFont.systemFont(ofSize: 17, weight: .bold)]
+        navigationItem.scrollEdgeAppearance = transparentBar
+
+        if let plId = playlist?.id {
+            sortOption = LibraryStore.shared.sortOption(forPlaylistId: plId)
+        }
+
         setupNavActions()
+        setupHeroBackdrop()
         setupTableAndHeader()
         loadSongs()
 
@@ -754,6 +771,33 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
         NotificationCenter.default.addObserver(self, selector: #selector(reloadTable), name: .downloadCompleted, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateDownloadButtonState), name: DownloadManager.queueStateChangedNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(reloadTable), name: .nowPlayingUpdated, object: nil)
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        heroWashLayer.frame = heroBackdropView.bounds
+    }
+
+    private func setupHeroBackdrop() {
+        heroBackdropView.translatesAutoresizingMaskIntoConstraints = false
+        heroBackdropView.isUserInteractionEnabled = false
+        view.addSubview(heroBackdropView)
+
+        heroWashLayer.colors = [
+            ArtworkPalette.fallback.vibrant.withAlphaComponent(0.92).cgColor,
+            ArtworkPalette.fallback.deep.withAlphaComponent(0.55).cgColor,
+            FreqaTheme.canvas.cgColor
+        ]
+        heroWashLayer.locations = [0.0, 0.56, 1.0]
+        heroBackdropView.layer.addSublayer(heroWashLayer)
+
+        heroBackdropTopConstraint = heroBackdropView.topAnchor.constraint(equalTo: view.topAnchor)
+        NSLayoutConstraint.activate([
+            heroBackdropTopConstraint,
+            heroBackdropView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            heroBackdropView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            heroBackdropView.heightAnchor.constraint(equalToConstant: 470)
+        ])
     }
 
     deinit {
@@ -780,6 +824,9 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
             sheet.addAction(UIAlertAction(title: "\(prefix)\(opt.title)", style: .default) { [weak self] _ in
                 guard let self = self else { return }
                 self.sortOption = opt
+                if let plId = self.playlist?.id {
+                    LibraryStore.shared.setSortOption(opt, forPlaylistId: plId)
+                }
                 self.applySort()
             })
         }
@@ -799,17 +846,8 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
     }
 
     private func setupTableAndHeader() {
-        let header = UIView(frame: CGRect(x: 0, y: 0, width: view.bounds.width, height: 368))
+        let header = UIView(frame: CGRect(x: 0, y: 0, width: view.bounds.width, height: 356))
         header.backgroundColor = .clear
-
-        heroWashLayer.frame = header.bounds
-        heroWashLayer.colors = [
-            ArtworkPalette.fallback.vibrant.withAlphaComponent(0.82).cgColor,
-            ArtworkPalette.fallback.deep.withAlphaComponent(0.45).cgColor,
-            FreqaTheme.canvas.cgColor
-        ]
-        heroWashLayer.locations = [0.0, 0.58, 1.0]
-        header.layer.insertSublayer(heroWashLayer, at: 0)
 
         let coverShadow = UIView()
         coverShadow.translatesAutoresizingMaskIntoConstraints = false
@@ -939,11 +977,17 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
     private func applyHeroPalette(from image: UIImage?, key: String?) {
         ArtworkPaletteCache.shared.extract(from: image, cacheKey: key) { [weak self] palette in
             guard let self = self else { return }
-            self.heroWashLayer.colors = [
-                palette.vibrant.withAlphaComponent(0.85).cgColor,
-                palette.deep.withAlphaComponent(0.50).cgColor,
+            let newColors = [
+                palette.vibrant.withAlphaComponent(0.95).cgColor,
+                palette.deep.withAlphaComponent(0.58).cgColor,
                 FreqaTheme.canvas.cgColor
             ]
+            let anim = CABasicAnimation(keyPath: "colors")
+            anim.fromValue = self.heroWashLayer.colors
+            anim.toValue = newColors
+            anim.duration = 0.45
+            self.heroWashLayer.add(anim, forKey: "heroShift")
+            self.heroWashLayer.colors = newColors
         }
     }
 
@@ -968,7 +1012,11 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        title = scrollView.contentOffset.y > 220 ? (playlist?.title ?? "Playlist") : ""
+        let scrolled = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
+        // Keep top edge pinned during rubber-band overscroll, smoothly parallax upward while scrolling down
+        heroBackdropTopConstraint.constant = min(0, -scrolled * 0.78)
+        heroBackdropView.alpha = max(0.0, min(1.0, 1.0 - (scrolled / 340.0)))
+        navigationItem.title = scrolled > 210 ? (playlist?.title ?? "Playlist") : ""
     }
 
     @objc private func changePlaylistCoverTapped() {

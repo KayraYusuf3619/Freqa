@@ -443,6 +443,28 @@ final class LibraryStore {
         }
     }
 
+    // MARK: - Persistent Sort Preferences (Library + Per-Playlist)
+    var librarySortOption: LibrarySortOption {
+        get {
+            let raw = UserDefaults.standard.integer(forKey: "Freqa_LibrarySortOption")
+            return LibrarySortOption(rawValue: raw) ?? .recent
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: "Freqa_LibrarySortOption")
+        }
+    }
+
+    func sortOption(forPlaylistId playlistId: String) -> LibrarySortOption {
+        let key = "Freqa_PlaylistSort_\(playlistId)"
+        guard UserDefaults.standard.object(forKey: key) != nil else { return .recent }
+        let raw = UserDefaults.standard.integer(forKey: key)
+        return LibrarySortOption(rawValue: raw) ?? .recent
+    }
+
+    func setSortOption(_ option: LibrarySortOption, forPlaylistId playlistId: String) {
+        UserDefaults.standard.set(option.rawValue, forKey: "Freqa_PlaylistSort_\(playlistId)")
+    }
+
     // MARK: - Sorting Helper
     func sortSongs(_ songs: [Song], by option: LibrarySortOption) -> [Song] {
         switch option {

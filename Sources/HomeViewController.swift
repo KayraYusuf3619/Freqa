@@ -36,7 +36,7 @@ class HomeViewController: UIViewController, UICollectionViewDelegate, UICollecti
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = greetingTitle()
+        navigationItem.title = ""
         view.backgroundColor = FreqaTheme.canvas
 
         setupAmbientHeader()

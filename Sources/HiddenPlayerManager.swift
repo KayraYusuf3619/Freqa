@@ -48,10 +48,11 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private var nextShuffledIndex: Int?
     private var isPreloadingNext = false
 
-    // Live Deciphered Stream URL (Used by DownloadManager for instant downloads)
+    // Live Deciphered Stream URL & Full Headers (Used by DownloadManager for instant downloads)
     var currentStreamURL: URL?
-    var currentStreamUserAgent: String = "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"
-    private let webUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+    var currentStreamHeaders: [String: String] = [:]
+    var currentStreamUserAgent: String = "com.google.ios.youtube/21.02.3 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    private let webUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
 
     // Playback State & Queue
     var queue: [Song] = []
@@ -77,6 +78,9 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         setupWebView()
         setupRemoteTransportControls()
         setupLifecycleObservers()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            StreamResolver.shared.warmUp()
+        }
     }
 
     private func setupAudioSession() {
@@ -371,11 +375,12 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
         if webViewActive {
             webViewActive = false
-            webView.load(URLRequest(url: URL(string: "about:blank")!))
+            webView.evaluateJavaScript("var v=document.querySelector('video'); if(v){v.pause();v.muted=true;}", completionHandler: nil)
         }
 
         currentSong = song
         currentStreamURL = nil
+        currentStreamHeaders = [:]
         isPlaying = true
         currentTime = 0
         duration = 0
@@ -403,24 +408,27 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             preloadedURL = nil
             preloadedHeaders = [:]
             currentStreamURL = readyURL
+            currentStreamHeaders = readyHeaders
             if let ua = readyHeaders["User-Agent"] { currentStreamUserAgent = ua }
             NotificationCenter.default.post(name: .streamURLResolved, object: readyURL)
             startNativeAVPlayer(with: readyURL, headers: readyHeaders, startAt: 0, fallbackSong: song, loadToken: loadToken, fadeInDuration: crossfadeDuration)
             return
         }
-        if let cached = streamCache[song.id], Date().timeIntervalSince(cached.cachedAt) < 1500 {
+        if let cached = StreamResolver.shared.cachedStream(for: song.id) {
             currentStreamURL = cached.url
+            currentStreamHeaders = cached.headers
             if let ua = cached.headers["User-Agent"] { currentStreamUserAgent = ua }
             NotificationCenter.default.post(name: .streamURLResolved, object: cached.url)
             startNativeAVPlayer(with: cached.url, headers: cached.headers, startAt: 0, fallbackSong: song, loadToken: loadToken, fadeInDuration: crossfadeDuration)
             return
         }
 
-        // 3. Resolve Native InnerTube Stream URL asynchronously (never blocks main thread)
+        // 3. Verified InnerTube + Warm BotGuard WebView Resolution (never stalls on dead 403 URLs!)
         resolveNativeStreamURL(for: song) { [weak self] resolvedURL, headers in
             guard let self = self, self.activeLoadToken == loadToken else { return }
             if let streamURL = resolvedURL {
                 self.currentStreamURL = streamURL
+                self.currentStreamHeaders = headers
                 if let ua = headers["User-Agent"] {
                     self.currentStreamUserAgent = ua
                 }
@@ -560,136 +568,27 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         }
     }
 
-    /// Quietly resolves and caches direct audio stream URLs for the top tracks so tapping plays nearly instantly.
+    /// Quietly resolves and caches verified audio stream URLs for the top tracks so tapping plays nearly instantly.
     func prefetchStreamURLs(for songs: [Song]) {
         let candidates = songs.filter { !$0.isLocalImport && DownloadManager.shared.localFileURL(for: $0.id) == nil }
-        for song in candidates.prefix(3) {
-            if let cached = streamCache[song.id], Date().timeIntervalSince(cached.cachedAt) < 1500 {
+        for song in candidates.prefix(2) {
+            if StreamResolver.shared.cachedStream(for: song.id) != nil {
                 continue
             }
-            resolveNativeStreamURL(for: song) { _, _ in }
+            StreamResolver.shared.resolveStream(for: song.id, preferNonHLS: false) { _ in }
         }
     }
 
     private func resolveNativeStreamURL(for song: Song, completion: @escaping (URL?, [String: String]) -> Void) {
-        if let cached = streamCache[song.id], Date().timeIntervalSince(cached.cachedAt) < 1500 {
-            DispatchQueue.main.async { completion(cached.url, cached.headers) }
-            return
-        }
-        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
-            DispatchQueue.main.async { completion(nil, [:]) }
-            return
-        }
-
-        let clients: [(ua: String, clientDict: [String: Any])] = [
-            (
-                "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-                [
-                    "clientName": "ANDROID_VR",
-                    "clientVersion": "1.65.10",
-                    "deviceMake": "Oculus",
-                    "deviceModel": "Quest 3",
-                    "osName": "Android",
-                    "osVersion": "12L",
-                    "hl": "en",
-                    "gl": "US"
-                ]
-            ),
-            (
-                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-                [
-                    "clientName": "IOS",
-                    "clientVersion": "20.10.4",
-                    "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iPhone",
-                    "osVersion": "18.3.2.22D82",
-                    "hl": "en",
-                    "gl": "US"
-                ]
-            )
-        ]
-
-        let lock = NSLock()
-        var completed = false
-        var remaining = clients.count
-
-        let quality = AudioSettingsManager.shared.audioQuality
-        let preferredItags: [Int]
-        if quality == "Low" {
-            preferredItags = [139, 140, 18]
-        } else if quality == "Normal" {
-            preferredItags = [140, 18, 139]
-        } else {
-            preferredItags = [141, 140, 18]
-        }
-
-        for client in clients {
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.timeoutInterval = 4.5
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue(client.ua, forHTTPHeaderField: "User-Agent")
-
-            let payload: [String: Any] = [
-                "videoId": song.id,
-                "context": ["client": client.clientDict],
-                "contentCheckOk": true,
-                "racyCheckOk": true
-            ]
-            request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-
-            innerTubeSession.dataTask(with: request) { [weak self] data, _, _ in
-                var foundURL: URL?
-                if let data = data,
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let streamingData = json["streamingData"] as? [String: Any] {
-                    let adaptive = streamingData["adaptiveFormats"] as? [[String: Any]] ?? []
-                    let muxed = streamingData["formats"] as? [[String: Any]] ?? []
-                    let allFormats = adaptive + muxed
-                    for itag in preferredItags {
-                        if let match = allFormats.first(where: { ($0["itag"] as? Int) == itag }),
-                           let urlStr = match["url"] as? String,
-                           let streamURL = URL(string: urlStr) {
-                            foundURL = streamURL
-                            break
-                        }
-                    }
-                    if foundURL == nil,
-                       let hlsStr = streamingData["hlsManifestUrl"] as? String,
-                       let hlsURL = URL(string: hlsStr) {
-                        foundURL = hlsURL
-                    }
-                }
-
-                lock.lock()
-                if let winURL = foundURL {
-                    let headers = ["User-Agent": client.ua]
-                    if !completed {
-                        completed = true
-                        lock.unlock()
-                        DispatchQueue.main.async {
-                            self?.streamCache[song.id] = CachedStream(url: winURL, headers: headers, cachedAt: Date())
-                            completion(winURL, headers)
-                        }
-                        return
-                    } else {
-                        lock.unlock()
-                        DispatchQueue.main.async {
-                            self?.backupStream = (songId: song.id, url: winURL, headers: headers)
-                        }
-                        return
-                    }
-                }
-                remaining -= 1
-                let allFailed = (!completed && remaining == 0)
-                if allFailed { completed = true }
-                lock.unlock()
-
-                if allFailed {
-                    DispatchQueue.main.async { completion(nil, [:]) }
-                }
-            }.resume()
+        StreamResolver.shared.resolveStream(for: song.id, preferNonHLS: false) { [weak self] resolved in
+            guard let resolved = resolved else {
+                DispatchQueue.main.async { completion(nil, [:]) }
+                return
+            }
+            DispatchQueue.main.async {
+                self?.streamCache[song.id] = CachedStream(url: resolved.url, headers: resolved.headers, cachedAt: resolved.resolvedAt)
+                completion(resolved.url, resolved.headers)
+            }
         }
     }
 
@@ -722,8 +621,23 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             }
             DispatchQueue.main.async {
                 guard self.activeLoadToken == token else { return }
+                self.currentStreamHeaders = headers
+                if let songId = self.currentSong?.id {
+                    let isHLS = streamURL.absoluteString.contains(".m3u8") || streamURL.absoluteString.contains("hls_")
+                    StreamResolver.shared.storeCachedStream(
+                        ResolvedAudioStream(
+                            url: streamURL,
+                            headers: headers,
+                            contentLength: 0,
+                            isHLS: isHLS,
+                            isAudioOnly: streamURL.absoluteString.contains("mime=audio"),
+                            sourceName: "HANDOFF_WEBVIEW",
+                            resolvedAt: Date()
+                        ),
+                        for: songId
+                    )
+                }
                 self.webView.evaluateJavaScript("let v = document.querySelector('video'); if(v) { v.pause(); v.muted = true; }", completionHandler: nil)
-                self.webView.load(URLRequest(url: URL(string: "about:blank")!))
                 self.webViewActive = false
                 self.silentKeepAlivePlayer?.pause()
                 self.startNativeAVPlayer(with: streamURL, headers: headers, startAt: seekTime, fallbackSong: nil, loadToken: token, fadeInDuration: 0)
