@@ -13,6 +13,7 @@ final class LibraryStore {
 
     private(set) var likedSongs: [Song] = []
     private(set) var customPlaylists: [Playlist] = []
+    private(set) var cachedYTPlaylists: [Playlist] = []
     private(set) var recentlyPlayed: [Song] = []
     private(set) var listeningHistory: [ListeningEvent] = []
     private(set) var followedArtists: [String] = []
@@ -48,6 +49,7 @@ final class LibraryStore {
     private func loadAll() {
         likedSongs = decode([Song].self, from: "liked_songs.json") ?? []
         customPlaylists = decode([Playlist].self, from: "custom_playlists.json") ?? []
+        cachedYTPlaylists = decode([Playlist].self, from: "cached_yt_playlists.json") ?? []
         recentlyPlayed = decode([Song].self, from: "recently_played.json") ?? []
         listeningHistory = decode([ListeningEvent].self, from: "listening_history.json") ?? []
         followedArtists = decode([String].self, from: "followed_artists.json") ?? []
@@ -176,6 +178,87 @@ final class LibraryStore {
         let moved = customPlaylists[idx].songs.remove(at: sourceIndex)
         customPlaylists[idx].songs.insert(moved, at: destinationIndex)
         persist(customPlaylists, to: "custom_playlists.json")
+    }
+
+    func addSongs(_ songs: [Song], toPlaylist playlistId: String) -> Int {
+        guard let idx = customPlaylists.firstIndex(where: { $0.id == playlistId }) else { return 0 }
+        var added = 0
+        for song in songs {
+            if !customPlaylists[idx].songs.contains(where: { $0.id == song.id }) {
+                var copy = song
+                copy.addedAt = Date()
+                customPlaylists[idx].songs.append(copy)
+                if customPlaylists[idx].coverUrl == nil {
+                    customPlaylists[idx].coverUrl = song.coverUrl
+                }
+                added += 1
+            }
+        }
+        if added > 0 {
+            customPlaylists[idx].subtitle = "\(customPlaylists[idx].songs.count) songs"
+            persist(customPlaylists, to: "custom_playlists.json")
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .libraryUpdated, object: nil)
+            }
+        }
+        return added
+    }
+
+    // MARK: - Offline Playlist Cache & Offline Availability
+    func cacheYTPlaylists(_ playlists: [Playlist]) {
+        guard !playlists.isEmpty else { return }
+        cachedYTPlaylists = playlists
+        persist(playlists, to: "cached_yt_playlists.json")
+    }
+
+    private func playlistTracksCacheFilename(for playlistId: String) -> String {
+        let safe = playlistId.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        return "yt_tracks_\(safe).json"
+    }
+
+    func cacheTracks(_ songs: [Song], forPlaylistId playlistId: String) {
+        guard !songs.isEmpty else { return }
+        persist(songs, to: playlistTracksCacheFilename(for: playlistId))
+    }
+
+    func cachedTracks(forPlaylistId playlistId: String) -> [Song] {
+        return decode([Song].self, from: playlistTracksCacheFilename(for: playlistId)) ?? []
+    }
+
+    /// Returns all playlists (custom + cached YouTube) that contain at least one downloaded/local track,
+    /// with their `.songs` pre-filtered to offline-playable tracks.
+    func offlinePlayablePlaylists(ytPlaylists: [Playlist]) -> [Playlist] {
+        let downloadedIds = Set(DownloadManager.shared.getDownloadedSongs().map { $0.id })
+        let localIds = Set(localImportedSongs.map { $0.id })
+        let availableIds = downloadedIds.union(localIds)
+
+        var results: [Playlist] = []
+        var seen = Set<String>()
+
+        for pl in customPlaylists {
+            seen.insert(pl.id)
+            let offlineSongs = pl.songs.filter { availableIds.contains($0.id) || $0.isLocalImport }
+            if !offlineSongs.isEmpty {
+                var copy = pl
+                copy.songs = offlineSongs
+                copy.subtitle = "Offline • \(offlineSongs.count) track\(offlineSongs.count == 1 ? "" : "s")"
+                results.append(copy)
+            }
+        }
+
+        let ytSource = ytPlaylists.isEmpty ? cachedYTPlaylists : ytPlaylists
+        for pl in ytSource where !seen.contains(pl.id) {
+            seen.insert(pl.id)
+            let cached = cachedTracks(forPlaylistId: pl.id)
+            let offlineSongs = cached.filter { availableIds.contains($0.id) }
+            if !offlineSongs.isEmpty {
+                var copy = pl
+                copy.songs = offlineSongs
+                copy.subtitle = "Offline • \(offlineSongs.count) of \(cached.count) tracks"
+                results.append(copy)
+            }
+        }
+        return results
     }
 
     func playlist(byId id: String) -> Playlist? {

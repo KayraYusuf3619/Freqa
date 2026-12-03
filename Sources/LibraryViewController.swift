@@ -3,12 +3,32 @@ import UniformTypeIdentifiers
 import PhotosUI
 
 class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewDataSource, UISearchResultsUpdating, UIDocumentPickerDelegate, PHPickerViewControllerDelegate {
+    private enum LibraryTab: Int {
+        case liked = 0
+        case playlists = 1
+        case offlinePlaylists = 2
+        case downloads = 3
+        case local = 4
+        case artists = 5
+    }
+
     let searchController = UISearchController(searchResultsController: nil)
-    private let filterPillBar = FreqaPillBar(items: ["Liked", "Playlists", "Downloads", "Local", "Artists"], horizontalInset: 16)
+    private let filterPillBar = FreqaPillBar(items: ["Liked", "Playlists", "Offline", "Downloads", "Local", "Artists"], horizontalInset: 16)
     private var selectedSegmentIndex: Int = 0
     private let sortBarButton = UIButton(type: .system)
+    private let selectAllButton = UIButton(type: .system)
     private let countMetaLabel = UILabel()
+    private let selectModeButton = UIButton(type: .system)
     let tableView = UITableView(frame: .zero, style: .plain)
+
+    // Multi-Select State & Floating Bulk Action Bar
+    private var isMultiSelectMode = false
+    private var selectedSongIds = Set<String>()
+    private let bulkBar = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
+    private let bulkPlaylistBtn = UIButton(type: .system)
+    private let bulkQueueBtn = UIButton(type: .system)
+    private let bulkDownloadBtn = UIButton(type: .system)
+    private let bulkDeleteBtn = UIButton(type: .system)
 
     // Active Downloads Pause / Stop Bar
     private let downloadStatusBar = UIView()
@@ -24,16 +44,29 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     var sortOption: LibrarySortOption = .recent
     var filterText: String = ""
 
+    private var activeTab: LibraryTab {
+        return LibraryTab(rawValue: selectedSegmentIndex) ?? .liked
+    }
+
+    private var supportsMultiSelect: Bool {
+        switch activeTab {
+        case .liked, .downloads, .local: return true
+        case .playlists, .offlinePlaylists, .artists: return false
+        }
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         title = "Your Library"
         view.backgroundColor = FreqaTheme.canvas
         navigationController?.navigationBar.prefersLargeTitles = true
         sortOption = LibraryStore.shared.librarySortOption
+        ytPlaylists = LibraryStore.shared.cachedYTPlaylists
 
         setupNavButtons()
         setupSearch()
         setupUI()
+        setupBulkActionBar()
 
         NotificationCenter.default.addObserver(self, selector: #selector(reloadAllData), name: .downloadCompleted, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateDownloadStatusBar), name: DownloadManager.queueStateChangedNotification, object: nil)
@@ -51,9 +84,7 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         super.viewWillAppear(animated)
         reloadAllData()
         updateDownloadStatusBar()
-        if ytPlaylists.isEmpty {
-            loadPlaylists()
-        }
+        loadPlaylists()
     }
 
     private func setupNavButtons() {
@@ -78,9 +109,22 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         sheet.addAction(UIAlertAction(title: "Create New Playlist", style: .default) { [weak self] _ in
             guard let self = self else { return }
             SongContextMenu.presentCreatePlaylistAlert(from: self) { _ in
-                self.selectedSegmentIndex = 1
-                self.filterPillBar.select(index: 1, animated: true, notify: false)
+                self.selectedSegmentIndex = LibraryTab.playlists.rawValue
+                self.filterPillBar.select(index: self.selectedSegmentIndex, animated: true, notify: false)
+                self.exitMultiSelect()
                 self.reloadTableAndEmptyState()
+            }
+        })
+        sheet.addAction(UIAlertAction(title: "Create Offline Playlist from Downloads", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            self.selectedSegmentIndex = LibraryTab.downloads.rawValue
+            self.filterPillBar.select(index: self.selectedSegmentIndex, animated: true, notify: false)
+            self.reloadTableAndEmptyState()
+            if self.filteredDownloads().isEmpty {
+                SongContextMenu.showToast("Download tracks first to build an Offline Playlist", in: self)
+            } else {
+                self.enterMultiSelect()
+                SongContextMenu.showToast("Select tracks (or tap Select All) → + Playlist", in: self)
             }
         })
         sheet.addAction(UIAlertAction(title: "Import Local Audio Files (MP3/M4A/WAV/FLAC)", style: .default) { [weak self] _ in
@@ -142,8 +186,9 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
             }
         }
         if importedCount > 0 {
-            selectedSegmentIndex = 3
-            filterPillBar.select(index: 3, animated: true, notify: false)
+            selectedSegmentIndex = LibraryTab.local.rawValue
+            filterPillBar.select(index: selectedSegmentIndex, animated: true, notify: false)
+            exitMultiSelect()
             reloadTableAndEmptyState()
             SongContextMenu.showToast("Imported \(importedCount) local track(s)", in: self)
         }
@@ -219,14 +264,15 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         filterPillBar.onSelectionChanged = { [weak self] idx in
             guard let self = self else { return }
             self.selectedSegmentIndex = idx
-            if idx == 1 && self.ytPlaylists.isEmpty {
-                self.loadPlaylists()
+            self.exitMultiSelect()
+            if idx == LibraryTab.playlists.rawValue || idx == LibraryTab.offlinePlaylists.rawValue {
+                if self.ytPlaylists.isEmpty { self.loadPlaylists() }
             }
             self.reloadTableAndEmptyState()
         }
         view.addSubview(filterPillBar)
 
-        // Spotify-style Sort & Count Sub-header Strip
+        // Sort + Select All / Select Utility Strip
         let utilityStrip = UIView()
         utilityStrip.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(utilityStrip)
@@ -239,10 +285,30 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         updateSortBarLabel()
         utilityStrip.addSubview(sortBarButton)
 
+        selectAllButton.translatesAutoresizingMaskIntoConstraints = false
+        selectAllButton.tintColor = FreqaTheme.accent
+        selectAllButton.setTitleColor(FreqaTheme.accent, for: .normal)
+        selectAllButton.titleLabel?.font = FreqaType.caption(12.5)
+        selectAllButton.setTitle("Select All", for: .normal)
+        selectAllButton.isHidden = true
+        selectAllButton.addTarget(self, action: #selector(toggleSelectAllTapped), for: .touchUpInside)
+        utilityStrip.addSubview(selectAllButton)
+
         countMetaLabel.translatesAutoresizingMaskIntoConstraints = false
         countMetaLabel.font = FreqaType.caption(12)
         countMetaLabel.textColor = FreqaTheme.textSecondary
         utilityStrip.addSubview(countMetaLabel)
+
+        selectModeButton.translatesAutoresizingMaskIntoConstraints = false
+        selectModeButton.setTitle("Select", for: .normal)
+        selectModeButton.titleLabel?.font = FreqaType.caption(12.5)
+        selectModeButton.tintColor = FreqaTheme.accent
+        selectModeButton.setTitleColor(FreqaTheme.accent, for: .normal)
+        selectModeButton.backgroundColor = FreqaTheme.accentSoft
+        selectModeButton.layer.cornerRadius = 11
+        selectModeButton.contentEdgeInsets = UIEdgeInsets(top: 3, left: 10, bottom: 3, right: 10)
+        selectModeButton.addTarget(self, action: #selector(toggleMultiSelectMode), for: .touchUpInside)
+        utilityStrip.addSubview(selectModeButton)
 
         // Active Downloads Control Bar
         downloadStatusBar.translatesAutoresizingMaskIntoConstraints = false
@@ -281,7 +347,7 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         tableView.register(PlaylistRowCell.self, forCellReuseIdentifier: PlaylistRowCell.reuseId)
         tableView.register(ArtistLibraryRowCell.self, forCellReuseIdentifier: ArtistLibraryRowCell.reuseId)
         tableView.rowHeight = 68
-        FreqaTheme.configureTableView(tableView, bottomInset: 112)
+        FreqaTheme.configureTableView(tableView, bottomInset: 150)
         view.addSubview(tableView)
 
         downloadBarHeightConstraint = downloadStatusBar.heightAnchor.constraint(equalToConstant: 0)
@@ -296,12 +362,18 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
             utilityStrip.topAnchor.constraint(equalTo: filterPillBar.bottomAnchor, constant: 6),
             utilityStrip.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
             utilityStrip.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
-            utilityStrip.heightAnchor.constraint(equalToConstant: 26),
+            utilityStrip.heightAnchor.constraint(equalToConstant: 28),
 
             sortBarButton.leadingAnchor.constraint(equalTo: utilityStrip.leadingAnchor),
             sortBarButton.centerYAnchor.constraint(equalTo: utilityStrip.centerYAnchor),
 
-            countMetaLabel.trailingAnchor.constraint(equalTo: utilityStrip.trailingAnchor),
+            selectAllButton.leadingAnchor.constraint(equalTo: utilityStrip.leadingAnchor),
+            selectAllButton.centerYAnchor.constraint(equalTo: utilityStrip.centerYAnchor),
+
+            selectModeButton.trailingAnchor.constraint(equalTo: utilityStrip.trailingAnchor),
+            selectModeButton.centerYAnchor.constraint(equalTo: utilityStrip.centerYAnchor),
+
+            countMetaLabel.trailingAnchor.constraint(equalTo: selectModeButton.leadingAnchor, constant: -10),
             countMetaLabel.centerYAnchor.constraint(equalTo: utilityStrip.centerYAnchor),
 
             downloadStatusBar.topAnchor.constraint(equalTo: utilityStrip.bottomAnchor, constant: 6),
@@ -318,6 +390,212 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
             tableView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             tableView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
+    }
+
+    // MARK: - Floating Bulk Action Toolbar (Multi-Select)
+    private func setupBulkActionBar() {
+        bulkBar.translatesAutoresizingMaskIntoConstraints = false
+        bulkBar.layer.cornerRadius = 18
+        bulkBar.layer.cornerCurve = .continuous
+        bulkBar.layer.borderWidth = 0.5
+        bulkBar.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        bulkBar.clipsToBounds = true
+        bulkBar.isHidden = true
+        bulkBar.alpha = 0
+        view.addSubview(bulkBar)
+
+        styleBulkButton(bulkPlaylistBtn, icon: "plus.rectangle.on.folder", title: "Playlist", tint: FreqaTheme.accent, action: #selector(bulkAddToPlaylistTapped))
+        styleBulkButton(bulkQueueBtn, icon: "text.badge.plus", title: "Queue", tint: .white, action: #selector(bulkAddToQueueTapped))
+        styleBulkButton(bulkDownloadBtn, icon: "arrow.down.circle", title: "Download", tint: FreqaTheme.accent, action: #selector(bulkDownloadTapped))
+        styleBulkButton(bulkDeleteBtn, icon: "trash", title: "Remove", tint: FreqaTheme.danger, action: #selector(bulkDeleteTapped))
+
+        let stack = UIStackView(arrangedSubviews: [bulkPlaylistBtn, bulkQueueBtn, bulkDownloadBtn, bulkDeleteBtn])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .horizontal
+        stack.distribution = .fillEqually
+        stack.spacing = 6
+        bulkBar.contentView.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            bulkBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            bulkBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            bulkBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -74),
+            bulkBar.heightAnchor.constraint(equalToConstant: 56),
+
+            stack.topAnchor.constraint(equalTo: bulkBar.contentView.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: bulkBar.contentView.bottomAnchor, constant: -6),
+            stack.leadingAnchor.constraint(equalTo: bulkBar.contentView.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: bulkBar.contentView.trailingAnchor, constant: -8)
+        ])
+    }
+
+    private func styleBulkButton(_ btn: UIButton, icon: String, title: String, tint: UIColor, action: Selector) {
+        let cfg = UIImage.SymbolConfiguration(pointSize: 13.5, weight: .bold)
+        btn.setImage(UIImage(systemName: icon, withConfiguration: cfg), for: .normal)
+        btn.setTitle(" \(title)", for: .normal)
+        btn.tintColor = tint
+        btn.setTitleColor(tint, for: .normal)
+        btn.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .bold)
+        btn.titleLabel?.adjustsFontSizeToFitWidth = true
+        btn.titleLabel?.minimumScaleFactor = 0.78
+        btn.addTarget(self, action: action, for: .touchUpInside)
+    }
+
+    private func currentSelectableSongs() -> [Song] {
+        switch activeTab {
+        case .liked: return filteredLikedSongs()
+        case .downloads: return filteredDownloads()
+        case .local: return filteredLocalFiles()
+        default: return []
+        }
+    }
+
+    private func currentSelectedSongs() -> [Song] {
+        return currentSelectableSongs().filter { selectedSongIds.contains($0.id) }
+    }
+
+    @objc private func toggleMultiSelectMode() {
+        FreqaHaptics.select()
+        if isMultiSelectMode {
+            exitMultiSelect()
+        } else {
+            enterMultiSelect()
+        }
+    }
+
+    private func enterMultiSelect() {
+        guard supportsMultiSelect, !currentSelectableSongs().isEmpty else { return }
+        isMultiSelectMode = true
+        selectedSongIds.removeAll()
+        updateMultiSelectChrome()
+        tableView.reloadData()
+    }
+
+    private func exitMultiSelect() {
+        guard isMultiSelectMode else { return }
+        isMultiSelectMode = false
+        selectedSongIds.removeAll()
+        updateMultiSelectChrome()
+        tableView.reloadData()
+    }
+
+    @objc private func toggleSelectAllTapped() {
+        FreqaHaptics.select()
+        let all = currentSelectableSongs()
+        if selectedSongIds.count == all.count && !all.isEmpty {
+            selectedSongIds.removeAll()
+        } else {
+            selectedSongIds = Set(all.map { $0.id })
+        }
+        updateMultiSelectChrome()
+        tableView.reloadData()
+    }
+
+    private func updateMultiSelectChrome() {
+        let songs = currentSelectableSongs()
+        let canSelect = supportsMultiSelect && !songs.isEmpty
+        selectModeButton.isHidden = !canSelect
+
+        sortBarButton.isHidden = isMultiSelectMode
+        selectAllButton.isHidden = !isMultiSelectMode
+
+        if isMultiSelectMode {
+            let allSelected = !songs.isEmpty && selectedSongIds.count == songs.count
+            selectAllButton.setTitle(allSelected ? "Deselect All" : "Select All (\(songs.count))", for: .normal)
+            selectModeButton.setTitle("Done", for: .normal)
+            countMetaLabel.text = "\(selectedSongIds.count) selected"
+            bulkDownloadBtn.isHidden = (activeTab == .downloads || activeTab == .local)
+
+            let hasSelection = !selectedSongIds.isEmpty
+            [bulkPlaylistBtn, bulkQueueBtn, bulkDownloadBtn, bulkDeleteBtn].forEach {
+                $0.isEnabled = hasSelection
+                $0.alpha = hasSelection ? 1.0 : 0.40
+            }
+
+            if bulkBar.isHidden {
+                bulkBar.isHidden = false
+                bulkBar.transform = CGAffineTransform(translationX: 0, y: 24)
+                FreqaSpring.snappy {
+                    self.bulkBar.alpha = 1.0
+                    self.bulkBar.transform = .identity
+                }
+            }
+        } else {
+            selectModeButton.setTitle("Select", for: .normal)
+            if !bulkBar.isHidden {
+                FreqaSpring.snappy({
+                    self.bulkBar.alpha = 0
+                    self.bulkBar.transform = CGAffineTransform(translationX: 0, y: 20)
+                }) { _ in
+                    self.bulkBar.isHidden = true
+                }
+            }
+        }
+    }
+
+    @objc private func bulkAddToPlaylistTapped() {
+        let picked = currentSelectedSongs()
+        guard !picked.isEmpty else { return }
+        FreqaHaptics.light()
+        SongContextMenu.presentBulkPlaylistPicker(for: picked, from: self) { [weak self] in
+            self?.exitMultiSelect()
+        }
+    }
+
+    @objc private func bulkAddToQueueTapped() {
+        let picked = currentSelectedSongs()
+        guard !picked.isEmpty else { return }
+        FreqaHaptics.light()
+        for s in picked {
+            HiddenPlayerManager.shared.addToQueue(s)
+        }
+        SongContextMenu.showToast("Added \(picked.count) tracks to queue", in: self)
+        exitMultiSelect()
+    }
+
+    @objc private func bulkDownloadTapped() {
+        let picked = currentSelectedSongs()
+        guard !picked.isEmpty else { return }
+        FreqaHaptics.light()
+        DownloadManager.shared.requestDownloadPlaylist(picked, from: self, sourceView: bulkDownloadBtn)
+        exitMultiSelect()
+    }
+
+    @objc private func bulkDeleteTapped() {
+        let picked = currentSelectedSongs()
+        guard !picked.isEmpty else { return }
+        FreqaHaptics.medium()
+
+        let actionName: String
+        switch activeTab {
+        case .downloads: actionName = "Delete \(picked.count) Downloaded Tracks"
+        case .liked: actionName = "Remove \(picked.count) Tracks from Liked Songs"
+        case .local: actionName = "Delete \(picked.count) Local Audio Files"
+        default: return
+        }
+
+        let alert = UIAlertController(title: actionName + "?", message: "This action cannot be undone.", preferredStyle: .actionSheet)
+        alert.addAction(UIAlertAction(title: actionName, style: .destructive) { [weak self] _ in
+            guard let self = self else { return }
+            switch self.activeTab {
+            case .downloads:
+                for s in picked { DownloadManager.shared.deleteDownload(for: s) }
+            case .liked:
+                for s in picked { if LibraryStore.shared.isLiked(s.id) { LibraryStore.shared.toggleLike(s) } }
+            case .local:
+                for s in picked { LibraryStore.shared.deleteLocalImportedSong(s) }
+            default:
+                break
+            }
+            self.exitMultiSelect()
+            self.reloadAllData()
+            SongContextMenu.showToast("Removed \(picked.count) track(s)", in: self)
+        })
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        if let pop = alert.popoverPresentationController {
+            pop.sourceView = bulkDeleteBtn
+        }
+        present(alert, animated: true)
     }
 
     @objc private func updateDownloadStatusBar() {
@@ -360,26 +638,38 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     private func reloadTableAndEmptyState() {
         let count: Int
         let emptySpec: (String, String, String)?
-        switch selectedSegmentIndex {
-        case 0:
+        let unit: String
+        switch activeTab {
+        case .liked:
             count = filteredLikedSongs().count
+            unit = "tracks"
             emptySpec = count == 0 ? ("heart", "No Liked Songs Yet", "Tap the heart icon on any song to build your favorites.") : nil
-        case 1:
+        case .playlists:
             count = filteredPlaylists().count
+            unit = "playlists"
             emptySpec = count == 0 ? ("music.note.list", "No Playlists Yet", "Tap '+' above to create a playlist or 'Sign In' to sync YouTube Music.") : nil
-        case 2:
+        case .offlinePlaylists:
+            count = filteredOfflinePlaylists().count
+            unit = "offline playlists"
+            emptySpec = count == 0 ? ("icloud.slash", "No Offline Playlists Yet", "Download songs from a playlist, or tap '+' → Create Offline Playlist from Downloads.") : nil
+        case .downloads:
             count = filteredDownloads().count
+            unit = "tracks"
             emptySpec = count == 0 ? ("arrow.down.circle", "No Offline Downloads", "Download tracks or playlists to listen completely offline.") : nil
-        case 3:
+        case .local:
             count = filteredLocalFiles().count
+            unit = "tracks"
             emptySpec = count == 0 ? ("folder.badge.plus", "No Local Audio Files", "Tap '+' above to import MP3, M4A, WAV, or FLAC files.") : nil
-        default:
+        case .artists:
             count = filteredArtists().count
+            unit = "artists"
             emptySpec = count == 0 ? ("person.crop.circle", "No Followed Artists", "Open any artist page and tap Follow to keep them here.") : nil
         }
 
-        let unit = selectedSegmentIndex == 1 ? "playlists" : (selectedSegmentIndex == 4 ? "artists" : "tracks")
-        countMetaLabel.text = "\(count) \(unit)"
+        if !isMultiSelectMode {
+            countMetaLabel.text = "\(count) \(unit)"
+        }
+        updateMultiSelectChrome()
 
         if let spec = emptySpec {
             tableView.backgroundView = FreqaEmptyStateView(icon: spec.0, title: spec.1, subtitle: spec.2)
@@ -391,9 +681,15 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
 
     private func loadPlaylists() {
         YouTubeManager.shared.fetchUserPlaylists { [weak self] fetched in
-            self?.ytPlaylists = fetched
-            if self?.selectedSegmentIndex == 1 {
-                self?.reloadTableAndEmptyState()
+            guard let self = self else { return }
+            if !fetched.isEmpty {
+                self.ytPlaylists = fetched
+                LibraryStore.shared.cacheYTPlaylists(fetched)
+            } else if self.ytPlaylists.isEmpty {
+                self.ytPlaylists = LibraryStore.shared.cachedYTPlaylists
+            }
+            if self.activeTab == .playlists || self.activeTab == .offlinePlaylists {
+                self.reloadTableAndEmptyState()
             }
         }
     }
@@ -406,7 +702,17 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     }
 
     private func filteredPlaylists() -> [Playlist] {
-        var all = LibraryStore.shared.customPlaylists + ytPlaylists
+        let ytSource = ytPlaylists.isEmpty ? LibraryStore.shared.cachedYTPlaylists : ytPlaylists
+        var all = LibraryStore.shared.customPlaylists + ytSource
+        if sortOption == .titleAZ || sortOption == .albumAZ {
+            all.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        }
+        guard !filterText.isEmpty else { return all }
+        return all.filter { $0.title.localizedCaseInsensitiveContains(filterText) || $0.subtitle.localizedCaseInsensitiveContains(filterText) }
+    }
+
+    private func filteredOfflinePlaylists() -> [Playlist] {
+        var all = LibraryStore.shared.offlinePlayablePlaylists(ytPlaylists: ytPlaylists)
         if sortOption == .titleAZ || sortOption == .albumAZ {
             all.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         }
@@ -437,29 +743,35 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
 
     // MARK: - UITableViewDataSource
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        switch selectedSegmentIndex {
-        case 0: return filteredLikedSongs().count
-        case 1: return filteredPlaylists().count
-        case 2: return filteredDownloads().count
-        case 3: return filteredLocalFiles().count
-        default: return filteredArtists().count
+        switch activeTab {
+        case .liked: return filteredLikedSongs().count
+        case .playlists: return filteredPlaylists().count
+        case .offlinePlaylists: return filteredOfflinePlaylists().count
+        case .downloads: return filteredDownloads().count
+        case .local: return filteredLocalFiles().count
+        case .artists: return filteredArtists().count
         }
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let currentId = HiddenPlayerManager.shared.currentSong?.id
 
-        switch selectedSegmentIndex {
-        case 0:
-            let song = filteredLikedSongs()[indexPath.row]
+        switch activeTab {
+        case .liked, .downloads, .local:
+            let song = currentSelectableSongs()[indexPath.row]
             let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
-            cell.configure(with: song, isNowPlaying: song.id == currentId) { [weak self] in
+            cell.configure(
+                with: song,
+                isNowPlaying: song.id == currentId,
+                isMultiSelectMode: isMultiSelectMode,
+                isMultiSelected: selectedSongIds.contains(song.id)
+            ) { [weak self] in
                 guard let self = self else { return }
                 SongContextMenu.presentSongOptions(for: song, from: self)
             }
             return cell
 
-        case 1:
+        case .playlists:
             let pl = filteredPlaylists()[indexPath.row]
             let cell = tableView.dequeueReusableCell(withIdentifier: PlaylistRowCell.reuseId, for: indexPath) as! PlaylistRowCell
             cell.configure(with: pl) { [weak self] in
@@ -467,25 +779,15 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
             }
             return cell
 
-        case 2:
-            let song = filteredDownloads()[indexPath.row]
-            let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
-            cell.configure(with: song, isNowPlaying: song.id == currentId) { [weak self] in
-                guard let self = self else { return }
-                SongContextMenu.presentSongOptions(for: song, from: self)
+        case .offlinePlaylists:
+            let pl = filteredOfflinePlaylists()[indexPath.row]
+            let cell = tableView.dequeueReusableCell(withIdentifier: PlaylistRowCell.reuseId, for: indexPath) as! PlaylistRowCell
+            cell.configure(with: pl) { [weak self] in
+                self?.presentPlaylistCoverOptions(for: pl)
             }
             return cell
 
-        case 3:
-            let song = filteredLocalFiles()[indexPath.row]
-            let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
-            cell.configure(with: song, isNowPlaying: song.id == currentId) { [weak self] in
-                guard let self = self else { return }
-                SongContextMenu.presentSongOptions(for: song, from: self)
-            }
-            return cell
-
-        default:
+        case .artists:
             let artistName = filteredArtists()[indexPath.row]
             let cell = tableView.dequeueReusableCell(withIdentifier: ArtistLibraryRowCell.reuseId, for: indexPath) as! ArtistLibraryRowCell
             cell.configure(artistName: artistName)
@@ -495,27 +797,50 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+
+        if isMultiSelectMode && supportsMultiSelect {
+            let items = currentSelectableSongs()
+            guard indexPath.row < items.count else { return }
+            let song = items[indexPath.row]
+            FreqaHaptics.select()
+            if selectedSongIds.contains(song.id) {
+                selectedSongIds.remove(song.id)
+            } else {
+                selectedSongIds.insert(song.id)
+            }
+            updateMultiSelectChrome()
+            tableView.reloadRows(at: [indexPath], with: .none)
+            return
+        }
+
         FreqaHaptics.light()
-        switch selectedSegmentIndex {
-        case 0:
+        switch activeTab {
+        case .liked:
             let items = filteredLikedSongs()
             guard indexPath.row < items.count else { return }
             HiddenPlayerManager.shared.play(song: items[indexPath.row], inQueue: items, contextName: "Liked Songs")
-        case 1:
+        case .playlists:
             let items = filteredPlaylists()
             guard indexPath.row < items.count else { return }
             let detailVC = PlaylistDetailViewController()
             detailVC.playlist = items[indexPath.row]
             navigationController?.pushViewController(detailVC, animated: true)
-        case 2:
+        case .offlinePlaylists:
+            let items = filteredOfflinePlaylists()
+            guard indexPath.row < items.count else { return }
+            let detailVC = PlaylistDetailViewController()
+            detailVC.playlist = items[indexPath.row]
+            detailVC.offlineOnlyMode = true
+            navigationController?.pushViewController(detailVC, animated: true)
+        case .downloads:
             let items = filteredDownloads()
             guard indexPath.row < items.count else { return }
             HiddenPlayerManager.shared.play(song: items[indexPath.row], inQueue: items, contextName: "Offline Downloads")
-        case 3:
+        case .local:
             let items = filteredLocalFiles()
             guard indexPath.row < items.count else { return }
             HiddenPlayerManager.shared.play(song: items[indexPath.row], inQueue: items, contextName: "Local Files")
-        default:
+        case .artists:
             let items = filteredArtists()
             guard indexPath.row < items.count else { return }
             let artistVC = ArtistViewController(artistName: items[indexPath.row])
@@ -523,27 +848,36 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         }
     }
 
+    func tableView(_ tableView: UITableView, canEditRowAt indexPath: IndexPath) -> Bool {
+        return !isMultiSelectMode
+    }
+
     func tableView(_ tableView: UITableView, commit editingStyle: UITableViewCell.EditingStyle, forRowAt indexPath: IndexPath) {
         guard editingStyle == .delete else { return }
-        switch selectedSegmentIndex {
-        case 0:
+        switch activeTab {
+        case .liked:
             let items = filteredLikedSongs()
             if indexPath.row < items.count { LibraryStore.shared.toggleLike(items[indexPath.row]) }
-        case 1:
+        case .playlists:
             let items = filteredPlaylists()
             if indexPath.row < items.count, items[indexPath.row].isLocal {
                 LibraryStore.shared.deletePlaylist(id: items[indexPath.row].id)
             }
-        case 2:
+        case .offlinePlaylists:
+            let items = filteredOfflinePlaylists()
+            if indexPath.row < items.count, items[indexPath.row].isLocal {
+                LibraryStore.shared.deletePlaylist(id: items[indexPath.row].id)
+            }
+        case .downloads:
             let items = filteredDownloads()
             if indexPath.row < items.count {
                 DownloadManager.shared.deleteDownload(for: items[indexPath.row])
                 reloadAllData()
             }
-        case 3:
+        case .local:
             let items = filteredLocalFiles()
             if indexPath.row < items.count { LibraryStore.shared.deleteLocalImportedSong(items[indexPath.row]) }
-        default:
+        case .artists:
             let items = filteredArtists()
             if indexPath.row < items.count { LibraryStore.shared.toggleFollowArtist(items[indexPath.row]) }
         }
@@ -703,7 +1037,13 @@ class PlaylistRowCell: UITableViewCell {
     func configure(with playlist: Playlist, onEditCover: @escaping () -> Void) {
         self.onEditCover = onEditCover
         titleLabel.text = playlist.title
-        subtitleLabel.text = playlist.isLocal ? "Playlist • \(playlist.songs.count) tracks" : playlist.subtitle
+        if playlist.subtitle.hasPrefix("Offline") {
+            subtitleLabel.text = playlist.subtitle
+            subtitleLabel.textColor = FreqaTheme.accent
+        } else {
+            subtitleLabel.text = playlist.isLocal ? "Playlist • \(playlist.songs.count) tracks" : playlist.subtitle
+            subtitleLabel.textColor = FreqaTheme.textSecondary
+        }
 
         if let customImg = LibraryStore.shared.customCoverImage(forPlaylistId: playlist.id) {
             coverView.image = customImg
@@ -726,14 +1066,24 @@ class PlaylistRowCell: UITableViewCell {
     }
 }
 
-// MARK: - Editorial Spotify-Style Playlist Detail Hero Screen
+// MARK: - Editorial Spotify-Style Playlist Detail Hero Screen (Full-Bleed Top Gradient + Offline Filter + Multi-Select)
 
 class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITableViewDataSource, PHPickerViewControllerDelegate {
     var playlist: Playlist?
+    var offlineOnlyMode: Bool = false
     private var originalSongs: [Song] = []
     var songs: [Song] = []
     private var sortOption: LibrarySortOption = .recent
     let tableView = UITableView()
+
+    // Multi-Select inside Playlist
+    private var isMultiSelectMode = false
+    private var selectedSongIds = Set<String>()
+    private let bulkBar = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
+    private let bulkSelectAllBtn = UIButton(type: .system)
+    private let bulkPlaylistBtn = UIButton(type: .system)
+    private let bulkDownloadBtn = UIButton(type: .system)
+    private let bulkQueueBtn = UIButton(type: .system)
 
     private let heroBackdropView = UIView()
     private let heroWashLayer = CAGradientLayer()
@@ -742,6 +1092,7 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
     private let headerTitleLabel = UILabel()
     private let headerCountLabel = UILabel()
     private let downloadButton = UIButton(type: .system)
+    private let offlineToggleButton = UIButton(type: .system)
     private let playFabButton = UIButton(type: .system)
 
     override func viewDidLoad() {
@@ -750,7 +1101,6 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
         view.backgroundColor = FreqaTheme.canvas
         navigationItem.largeTitleDisplayMode = .never
 
-        // Transparent scroll-edge navigation bar so hero artwork color flows seamlessly behind status bar & Dynamic Island!
         let transparentBar = UINavigationBarAppearance()
         transparentBar.configureWithTransparentBackground()
         transparentBar.backgroundColor = .clear
@@ -765,6 +1115,7 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
         setupNavActions()
         setupHeroBackdrop()
         setupTableAndHeader()
+        setupPlaylistBulkBar()
         loadSongs()
 
         NotificationCenter.default.addObserver(self, selector: #selector(loadSongs), name: .libraryUpdated, object: nil)
@@ -806,11 +1157,15 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
 
     private func setupNavActions() {
         var items: [UIBarButtonItem] = []
+        let selectBtn = UIBarButtonItem(title: isMultiSelectMode ? "Done" : "Select", style: .plain, target: self, action: #selector(togglePlaylistMultiSelect))
+        selectBtn.tintColor = isMultiSelectMode ? FreqaTheme.accent : FreqaTheme.textPrimary
+        items.append(selectBtn)
+
         let sortBtn = UIBarButtonItem(image: UIImage(systemName: "arrow.up.arrow.down"), style: .plain, target: self, action: #selector(sortPlaylistTapped))
         items.append(sortBtn)
 
-        if playlist?.isLocal == true {
-            let editBtn = UIBarButtonItem(title: "Edit", style: .plain, target: self, action: #selector(toggleEditMode))
+        if playlist?.isLocal == true && !isMultiSelectMode {
+            let editBtn = UIBarButtonItem(title: tableView.isEditing ? "Done" : "Edit", style: .plain, target: self, action: #selector(toggleEditMode))
             items.append(editBtn)
         }
         navigationItem.rightBarButtonItems = items
@@ -832,15 +1187,23 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
         }
         sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         if let pop = sheet.popoverPresentationController {
-            pop.barButtonItem = navigationItem.rightBarButtonItems?.first
+            pop.barButtonItem = navigationItem.rightBarButtonItems?.last
         }
         present(sheet, animated: true)
     }
 
     private func applySort() {
-        songs = LibraryStore.shared.sortSongs(originalSongs, by: sortOption)
+        let base: [Song]
+        if offlineOnlyMode {
+            base = originalSongs.filter { DownloadManager.shared.isSongDownloaded($0.id) || $0.isLocalImport }
+        } else {
+            base = originalSongs
+        }
+        songs = LibraryStore.shared.sortSongs(base, by: sortOption)
         let source = playlist?.isLocal == true ? "Custom Playlist" : "YouTube Music"
-        headerCountLabel.text = "\(source) • \(songs.count) tracks"
+        let offlineTag = offlineOnlyMode ? " • Offline Only" : ""
+        headerCountLabel.text = "\(source)\(offlineTag) • \(songs.count) tracks"
+        updateOfflineToggleAppearance()
         refreshHeaderCover()
         tableView.reloadData()
     }
@@ -885,17 +1248,16 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
         headerCountLabel.textColor = FreqaTheme.textSecondary
         header.addSubview(headerCountLabel)
 
-        // Spotify-style Action Row: Left utility icons (Download, Edit Cover) + Right Shuffle & Play FAB
         downloadButton.translatesAutoresizingMaskIntoConstraints = false
         downloadButton.addTarget(self, action: #selector(downloadAllTapped), for: .touchUpInside)
         header.addSubview(downloadButton)
 
-        let coverBtn = UIButton(type: .system)
-        coverBtn.translatesAutoresizingMaskIntoConstraints = false
-        coverBtn.setImage(UIImage(systemName: "photo.badge.plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .semibold)), for: .normal)
-        coverBtn.tintColor = FreqaTheme.textSecondary
-        coverBtn.addTarget(self, action: #selector(changePlaylistCoverTapped), for: .touchUpInside)
-        header.addSubview(coverBtn)
+        offlineToggleButton.translatesAutoresizingMaskIntoConstraints = false
+        offlineToggleButton.titleLabel?.font = FreqaType.caption(12)
+        offlineToggleButton.layer.cornerRadius = 13
+        offlineToggleButton.contentEdgeInsets = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
+        offlineToggleButton.addTarget(self, action: #selector(toggleOfflineFilter), for: .touchUpInside)
+        header.addSubview(offlineToggleButton)
 
         let shuffleBtn = UIButton(type: .system)
         shuffleBtn.translatesAutoresizingMaskIntoConstraints = false
@@ -944,10 +1306,9 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
             downloadButton.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 16),
             downloadButton.heightAnchor.constraint(equalToConstant: 36),
 
-            coverBtn.centerYAnchor.constraint(equalTo: downloadButton.centerYAnchor),
-            coverBtn.leadingAnchor.constraint(equalTo: downloadButton.trailingAnchor, constant: 14),
-            coverBtn.widthAnchor.constraint(equalToConstant: 36),
-            coverBtn.heightAnchor.constraint(equalToConstant: 36),
+            offlineToggleButton.centerYAnchor.constraint(equalTo: downloadButton.centerYAnchor),
+            offlineToggleButton.leadingAnchor.constraint(equalTo: downloadButton.trailingAnchor, constant: 10),
+            offlineToggleButton.heightAnchor.constraint(equalToConstant: 28),
 
             playFabButton.centerYAnchor.constraint(equalTo: downloadButton.centerYAnchor),
             playFabButton.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
@@ -960,6 +1321,7 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
             shuffleBtn.heightAnchor.constraint(equalToConstant: 38)
         ])
 
+        updateOfflineToggleAppearance()
         refreshHeaderCover()
         updateDownloadButtonState()
 
@@ -970,8 +1332,148 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
         tableView.register(SongRowCell.self, forCellReuseIdentifier: SongRowCell.reuseId)
         tableView.rowHeight = 64
         tableView.tableHeaderView = header
-        FreqaTheme.configureTableView(tableView, bottomInset: 112)
+        FreqaTheme.configureTableView(tableView, bottomInset: 150)
         view.addSubview(tableView)
+    }
+
+    private func setupPlaylistBulkBar() {
+        bulkBar.translatesAutoresizingMaskIntoConstraints = false
+        bulkBar.layer.cornerRadius = 18
+        bulkBar.layer.cornerCurve = .continuous
+        bulkBar.layer.borderWidth = 0.5
+        bulkBar.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        bulkBar.clipsToBounds = true
+        bulkBar.isHidden = true
+        bulkBar.alpha = 0
+        view.addSubview(bulkBar)
+
+        let cfg = UIImage.SymbolConfiguration(pointSize: 13, weight: .bold)
+        func style(_ btn: UIButton, icon: String, title: String, tint: UIColor, action: Selector) {
+            btn.setImage(UIImage(systemName: icon, withConfiguration: cfg), for: .normal)
+            btn.setTitle(" \(title)", for: .normal)
+            btn.tintColor = tint
+            btn.setTitleColor(tint, for: .normal)
+            btn.titleLabel?.font = .systemFont(ofSize: 12, weight: .bold)
+            btn.titleLabel?.adjustsFontSizeToFitWidth = true
+            btn.titleLabel?.minimumScaleFactor = 0.76
+            btn.addTarget(self, action: action, for: .touchUpInside)
+        }
+
+        style(bulkSelectAllBtn, icon: "checkmark.circle", title: "All", tint: FreqaTheme.accent, action: #selector(playlistSelectAllTapped))
+        style(bulkPlaylistBtn, icon: "plus.rectangle.on.folder", title: "Playlist", tint: .white, action: #selector(playlistBulkAddTapped))
+        style(bulkDownloadBtn, icon: "arrow.down.circle", title: "Download", tint: FreqaTheme.accent, action: #selector(playlistBulkDownloadTapped))
+        style(bulkQueueBtn, icon: "text.badge.plus", title: "Queue", tint: .white, action: #selector(playlistBulkQueueTapped))
+
+        let stack = UIStackView(arrangedSubviews: [bulkSelectAllBtn, bulkPlaylistBtn, bulkDownloadBtn, bulkQueueBtn])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .horizontal
+        stack.distribution = .fillEqually
+        stack.spacing = 4
+        bulkBar.contentView.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            bulkBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            bulkBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            bulkBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -74),
+            bulkBar.heightAnchor.constraint(equalToConstant: 56),
+
+            stack.topAnchor.constraint(equalTo: bulkBar.contentView.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: bulkBar.contentView.bottomAnchor, constant: -6),
+            stack.leadingAnchor.constraint(equalTo: bulkBar.contentView.leadingAnchor, constant: 6),
+            stack.trailingAnchor.constraint(equalTo: bulkBar.contentView.trailingAnchor, constant: -6)
+        ])
+    }
+
+    @objc private func togglePlaylistMultiSelect() {
+        FreqaHaptics.select()
+        isMultiSelectMode.toggle()
+        selectedSongIds.removeAll()
+        if isMultiSelectMode && tableView.isEditing {
+            tableView.setEditing(false, animated: true)
+        }
+        setupNavActions()
+        updatePlaylistBulkChrome()
+        tableView.reloadData()
+    }
+
+    @objc private func playlistSelectAllTapped() {
+        FreqaHaptics.select()
+        if selectedSongIds.count == songs.count && !songs.isEmpty {
+            selectedSongIds.removeAll()
+        } else {
+            selectedSongIds = Set(songs.map { $0.id })
+        }
+        updatePlaylistBulkChrome()
+        tableView.reloadData()
+    }
+
+    private func updatePlaylistBulkChrome() {
+        let allSelected = !songs.isEmpty && selectedSongIds.count == songs.count
+        bulkSelectAllBtn.setTitle(allSelected ? " None" : " All", for: .normal)
+        let hasAny = !selectedSongIds.isEmpty
+        [bulkPlaylistBtn, bulkDownloadBtn, bulkQueueBtn].forEach {
+            $0.isEnabled = hasAny
+            $0.alpha = hasAny ? 1.0 : 0.40
+        }
+        if isMultiSelectMode {
+            if bulkBar.isHidden {
+                bulkBar.isHidden = false
+                bulkBar.transform = CGAffineTransform(translationX: 0, y: 24)
+                FreqaSpring.snappy {
+                    self.bulkBar.alpha = 1.0
+                    self.bulkBar.transform = .identity
+                }
+            }
+        } else if !bulkBar.isHidden {
+            FreqaSpring.snappy({
+                self.bulkBar.alpha = 0
+                self.bulkBar.transform = CGAffineTransform(translationX: 0, y: 20)
+            }) { _ in
+                self.bulkBar.isHidden = true
+            }
+        }
+    }
+
+    @objc private func playlistBulkAddTapped() {
+        let picked = songs.filter { selectedSongIds.contains($0.id) }
+        guard !picked.isEmpty else { return }
+        FreqaHaptics.light()
+        SongContextMenu.presentBulkPlaylistPicker(for: picked, from: self) { [weak self] in
+            self?.isMultiSelectMode = false
+            self?.selectedSongIds.removeAll()
+            self?.setupNavActions()
+            self?.updatePlaylistBulkChrome()
+            self?.tableView.reloadData()
+        }
+    }
+
+    @objc private func playlistBulkDownloadTapped() {
+        let picked = songs.filter { selectedSongIds.contains($0.id) }
+        guard !picked.isEmpty else { return }
+        FreqaHaptics.light()
+        DownloadManager.shared.requestDownloadPlaylist(picked, from: self, sourceView: bulkDownloadBtn)
+        togglePlaylistMultiSelect()
+    }
+
+    @objc private func playlistBulkQueueTapped() {
+        let picked = songs.filter { selectedSongIds.contains($0.id) }
+        guard !picked.isEmpty else { return }
+        FreqaHaptics.light()
+        for s in picked { HiddenPlayerManager.shared.addToQueue(s) }
+        SongContextMenu.showToast("Added \(picked.count) tracks to queue", in: self)
+        togglePlaylistMultiSelect()
+    }
+
+    @objc private func toggleOfflineFilter() {
+        FreqaHaptics.select()
+        offlineOnlyMode.toggle()
+        applySort()
+    }
+
+    private func updateOfflineToggleAppearance() {
+        offlineToggleButton.setTitle(offlineOnlyMode ? "Offline Only ✓" : "Offline Only", for: .normal)
+        offlineToggleButton.backgroundColor = offlineOnlyMode ? FreqaTheme.accent : FreqaTheme.surfaceElevated.withAlphaComponent(0.75)
+        offlineToggleButton.setTitleColor(offlineOnlyMode ? .black : FreqaTheme.textPrimary, for: .normal)
     }
 
     private func applyHeroPalette(from image: UIImage?, key: String?) {
@@ -1013,7 +1515,6 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         let scrolled = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
-        // Keep top edge pinned during rubber-band overscroll, smoothly parallax upward while scrolling down
         heroBackdropTopConstraint.constant = min(0, -scrolled * 0.78)
         heroBackdropView.alpha = max(0.0, min(1.0, 1.0 - (scrolled / 340.0)))
         navigationItem.title = scrolled > 210 ? (playlist?.title ?? "Playlist") : ""
@@ -1077,20 +1578,36 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
             self.playlist = updated
             self.originalSongs = updated.songs
             self.applySort()
-            HiddenPlayerManager.shared.prefetchStreamURLs(for: Array(self.songs.prefix(3)))
+            HiddenPlayerManager.shared.prefetchStreamURLs(for: Array(self.songs.prefix(2)))
             return
         }
+
+        // Instant offline-first load from cached tracks on disk!
+        let cached = LibraryStore.shared.cachedTracks(forPlaylistId: pl.id)
+        if !cached.isEmpty {
+            self.originalSongs = cached
+            self.applySort()
+        } else if !pl.songs.isEmpty {
+            self.originalSongs = pl.songs
+            self.applySort()
+        }
+
         YouTubeManager.shared.fetchPlaylistSongs(browseId: pl.id) { [weak self] fetched in
-            guard let self = self else { return }
+            guard let self = self, !fetched.isEmpty else { return }
+            LibraryStore.shared.cacheTracks(fetched, forPlaylistId: pl.id)
             self.originalSongs = fetched
             self.applySort()
-            HiddenPlayerManager.shared.prefetchStreamURLs(for: Array(self.songs.prefix(3)))
+            HiddenPlayerManager.shared.prefetchStreamURLs(for: Array(self.songs.prefix(2)))
         }
     }
 
     @objc private func reloadTable() {
         updateDownloadButtonState()
-        tableView.reloadData()
+        if offlineOnlyMode {
+            applySort()
+        } else {
+            tableView.reloadData()
+        }
     }
 
     @objc private func playAllTapped() {
@@ -1115,9 +1632,7 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
 
     @objc private func toggleEditMode() {
         tableView.setEditing(!tableView.isEditing, animated: true)
-        if let items = navigationItem.rightBarButtonItems, items.count > 1 {
-            items[1].title = tableView.isEditing ? "Done" : "Edit"
-        }
+        setupNavActions()
     }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
@@ -1128,7 +1643,12 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
         let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
         let song = songs[indexPath.row]
         let isNowPlaying = HiddenPlayerManager.shared.currentSong?.id == song.id
-        cell.configure(with: song, isNowPlaying: isNowPlaying) { [weak self] in
+        cell.configure(
+            with: song,
+            isNowPlaying: isNowPlaying,
+            isMultiSelectMode: isMultiSelectMode,
+            isMultiSelected: selectedSongIds.contains(song.id)
+        ) { [weak self] in
             guard let self = self else { return }
             SongContextMenu.presentSongOptions(for: song, from: self)
         }
@@ -1137,21 +1657,32 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
-        FreqaHaptics.light()
         let song = songs[indexPath.row]
+        if isMultiSelectMode {
+            FreqaHaptics.select()
+            if selectedSongIds.contains(song.id) {
+                selectedSongIds.remove(song.id)
+            } else {
+                selectedSongIds.insert(song.id)
+            }
+            updatePlaylistBulkChrome()
+            tableView.reloadRows(at: [indexPath], with: .none)
+            return
+        }
+        FreqaHaptics.light()
         HiddenPlayerManager.shared.play(song: song, inQueue: songs, contextName: playlist?.title ?? "Playlist")
     }
 
     func tableView(_ tableView: UITableView, canEditRowAt indexPath: IndexPath) -> Bool {
-        return playlist?.isLocal == true && sortOption == .recent
+        return !isMultiSelectMode && playlist?.isLocal == true && sortOption == .recent && !offlineOnlyMode
     }
 
     func tableView(_ tableView: UITableView, canMoveRowAt indexPath: IndexPath) -> Bool {
-        return playlist?.isLocal == true && sortOption == .recent
+        return !isMultiSelectMode && playlist?.isLocal == true && sortOption == .recent && !offlineOnlyMode
     }
 
     func tableView(_ tableView: UITableView, moveRowAt sourceIndexPath: IndexPath, to destinationIndexPath: IndexPath) {
-        guard let pl = playlist, pl.isLocal, sortOption == .recent else { return }
+        guard let pl = playlist, pl.isLocal, sortOption == .recent, !offlineOnlyMode else { return }
         LibraryStore.shared.moveSong(inPlaylist: pl.id, from: sourceIndexPath.row, to: destinationIndexPath.row)
         let moved = originalSongs.remove(at: sourceIndexPath.row)
         originalSongs.insert(moved, at: destinationIndexPath.row)
@@ -1159,7 +1690,7 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
     }
 
     func tableView(_ tableView: UITableView, commit editingStyle: UITableViewCell.EditingStyle, forRowAt indexPath: IndexPath) {
-        guard let pl = playlist, pl.isLocal, sortOption == .recent, editingStyle == .delete else { return }
+        guard let pl = playlist, pl.isLocal, sortOption == .recent, !offlineOnlyMode, editingStyle == .delete else { return }
         LibraryStore.shared.removeSong(at: indexPath.row, fromPlaylist: pl.id)
     }
 }

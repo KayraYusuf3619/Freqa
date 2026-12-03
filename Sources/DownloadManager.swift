@@ -390,6 +390,7 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
                 : HiddenPlayerManager.shared.currentStreamHeaders
             let isHLS = liveURL.absoluteString.contains(".m3u8") || liveURL.absoluteString.contains("hls_")
             let stream = ResolvedAudioStream(
+                videoId: song.id,
                 url: liveURL,
                 headers: headers,
                 contentLength: 0,
@@ -407,7 +408,7 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         if attempt > 0 {
             StreamResolver.shared.invalidateCache(for: song.id)
         }
-        StreamResolver.shared.resolveStream(for: song.id, preferNonHLS: true) { [weak self] resolved in
+        StreamResolver.shared.resolveStream(for: song.id, preferNonHLS: true, priority: .download, allowWebView: true) { [weak self] resolved in
             guard let self = self else { return }
             DispatchQueue.main.async {
                 self.activeResolveIds.remove(song.id)

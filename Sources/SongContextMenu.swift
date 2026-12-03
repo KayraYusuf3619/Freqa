@@ -99,6 +99,46 @@ final class SongContextMenu {
         presenter.present(sheet, animated: true)
     }
 
+    static func presentBulkPlaylistPicker(for songs: [Song], from presenter: UIViewController, onCompleted: (() -> Void)? = nil) {
+        guard !songs.isEmpty else { return }
+        let sheet = UIAlertController(
+            title: "Add \(songs.count) Tracks to Playlist",
+            message: "Choose an existing playlist or create a new Offline Playlist.",
+            preferredStyle: .actionSheet
+        )
+
+        sheet.addAction(UIAlertAction(title: "+ Create New Playlist (\(songs.count) tracks)", style: .default) { _ in
+            let alert = UIAlertController(title: "New Playlist", message: "Name your playlist for these \(songs.count) tracks.", preferredStyle: .alert)
+            alert.addTextField { tf in
+                tf.placeholder = "Offline Mix"
+                tf.autocapitalizationType = .words
+            }
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            alert.addAction(UIAlertAction(title: "Create", style: .default) { _ in
+                let name = alert.textFields?.first?.text ?? ""
+                let pl = LibraryStore.shared.createPlaylist(title: name, subtitle: "\(songs.count) tracks", initialSongs: songs)
+                showToast("Created \"\(pl.title)\" (\(songs.count) tracks)", in: presenter)
+                onCompleted?()
+            })
+            presenter.present(alert, animated: true)
+        })
+
+        for pl in LibraryStore.shared.customPlaylists {
+            sheet.addAction(UIAlertAction(title: "\(pl.title) (\(pl.songs.count))", style: .default) { _ in
+                let added = LibraryStore.shared.addSongs(songs, toPlaylist: pl.id)
+                showToast(added > 0 ? "Added \(added) track(s) to \(pl.title)" : "Already in \(pl.title)", in: presenter)
+                onCompleted?()
+            })
+        }
+
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        if let pop = sheet.popoverPresentationController {
+            pop.sourceView = presenter.view
+            pop.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.maxY - 80, width: 1, height: 1)
+        }
+        presenter.present(sheet, animated: true)
+    }
+
     static func presentCreatePlaylistAlert(from presenter: UIViewController, initialSong: Song? = nil, completion: ((Playlist) -> Void)? = nil) {
         let alert = UIAlertController(title: "New Playlist", message: "Give your playlist a name.", preferredStyle: .alert)
         alert.addTextField { tf in

@@ -548,7 +548,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             return
         }
         if preloadedSongId == nextSong.id && preloadedPlayerItemSongId == nextSong.id { return }
-        if let cached = streamCache[nextSong.id], Date().timeIntervalSince(cached.cachedAt) < 1500 {
+        if let cached = StreamResolver.shared.cachedStream(for: nextSong.id) {
             preloadedSongId = nextSong.id
             preloadedURL = cached.url
             preloadedHeaders = cached.headers
@@ -556,37 +556,39 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             return
         }
         isPreloadingNext = true
-        resolveNativeStreamURL(for: nextSong) { [weak self] url, headers in
+        let expectedId = nextSong.id
+        StreamResolver.shared.resolveStream(for: expectedId, preferNonHLS: false, priority: .background, allowWebView: false) { [weak self] resolved in
             guard let self = self else { return }
             self.isPreloadingNext = false
-            if let url = url {
-                self.preloadedSongId = nextSong.id
-                self.preloadedURL = url
-                self.preloadedHeaders = headers
-                self.prewarmPlayerItem(for: nextSong.id, url: url, headers: headers)
+            if let resolved = resolved, resolved.videoId == expectedId {
+                self.preloadedSongId = expectedId
+                self.preloadedURL = resolved.url
+                self.preloadedHeaders = resolved.headers
+                self.prewarmPlayerItem(for: expectedId, url: resolved.url, headers: resolved.headers)
             }
         }
     }
 
-    /// Quietly resolves and caches verified audio stream URLs for the top tracks so tapping plays nearly instantly.
+    /// Quietly resolves and caches verified InnerTube stream URLs for top tracks without disturbing the WebView extractor.
     func prefetchStreamURLs(for songs: [Song]) {
         let candidates = songs.filter { !$0.isLocalImport && DownloadManager.shared.localFileURL(for: $0.id) == nil }
         for song in candidates.prefix(2) {
             if StreamResolver.shared.cachedStream(for: song.id) != nil {
                 continue
             }
-            StreamResolver.shared.resolveStream(for: song.id, preferNonHLS: false) { _ in }
+            StreamResolver.shared.resolveStream(for: song.id, preferNonHLS: false, priority: .background, allowWebView: false) { _ in }
         }
     }
 
-    private func resolveNativeStreamURL(for song: Song, completion: @escaping (URL?, [String: String]) -> Void) {
-        StreamResolver.shared.resolveStream(for: song.id, preferNonHLS: false) { [weak self] resolved in
-            guard let resolved = resolved else {
+    private func resolveNativeStreamURL(for song: Song, priority: StreamResolver.Priority = .playback, completion: @escaping (URL?, [String: String]) -> Void) {
+        let targetId = song.id
+        StreamResolver.shared.resolveStream(for: targetId, preferNonHLS: false, priority: priority, allowWebView: true) { [weak self] resolved in
+            guard let resolved = resolved, resolved.videoId == targetId else {
                 DispatchQueue.main.async { completion(nil, [:]) }
                 return
             }
             DispatchQueue.main.async {
-                self?.streamCache[song.id] = CachedStream(url: resolved.url, headers: resolved.headers, cachedAt: resolved.resolvedAt)
+                self?.streamCache[targetId] = CachedStream(url: resolved.url, headers: resolved.headers, cachedAt: resolved.resolvedAt)
                 completion(resolved.url, resolved.headers)
             }
         }
@@ -626,6 +628,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                     let isHLS = streamURL.absoluteString.contains(".m3u8") || streamURL.absoluteString.contains("hls_")
                     StreamResolver.shared.storeCachedStream(
                         ResolvedAudioStream(
+                            videoId: songId,
                             url: streamURL,
                             headers: headers,
                             contentLength: 0,
@@ -780,6 +783,8 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                         }
                     }
                 } else if item.status == .failed, let fbSong = fallbackSong {
+                    StreamResolver.shared.invalidateCache(for: fbSong.id)
+                    self.streamCache.removeValue(forKey: fbSong.id)
                     if let backup = self.backupStream, backup.songId == fbSong.id {
                         self.backupStream = nil
                         self.streamCache[fbSong.id] = CachedStream(url: backup.url, headers: backup.headers, cachedAt: Date())

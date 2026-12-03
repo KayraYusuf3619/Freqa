@@ -6,6 +6,7 @@ class SongRowCell: UITableViewCell {
     static let reuseId = "SongRowCell"
 
     private let highlightBackdrop = UIView()
+    private let selectIconView = UIImageView()
     private let indexLabel = UILabel()
     private let artworkView = UIImageView()
     private let eqOverlay = UIView()
@@ -36,6 +37,11 @@ class SongRowCell: UITableViewCell {
         highlightBackdrop.layer.cornerCurve = .continuous
         highlightBackdrop.alpha = 0
         contentView.addSubview(highlightBackdrop)
+
+        selectIconView.translatesAutoresizingMaskIntoConstraints = false
+        selectIconView.contentMode = .scaleAspectFit
+        selectIconView.isHidden = true
+        contentView.addSubview(selectIconView)
 
         indexLabel.translatesAutoresizingMaskIntoConstraints = false
         indexLabel.font = FreqaType.mono(13.5, weight: .semibold)
@@ -99,6 +105,11 @@ class SongRowCell: UITableViewCell {
             highlightBackdrop.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 8),
             highlightBackdrop.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
 
+            selectIconView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 14),
+            selectIconView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            selectIconView.widthAnchor.constraint(equalToConstant: 24),
+            selectIconView.heightAnchor.constraint(equalToConstant: 24),
+
             indexLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
             indexLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             indexLabel.widthAnchor.constraint(equalToConstant: 24),
@@ -145,6 +156,7 @@ class SongRowCell: UITableViewCell {
         artworkView.image = nil
         eqOverlay.isHidden = true
         eqView.setAnimating(false)
+        selectIconView.isHidden = true
         indexLabel.isHidden = true
         artworkLeadingConstraint.constant = 16
         highlightBackdrop.alpha = 0
@@ -157,20 +169,34 @@ class SongRowCell: UITableViewCell {
         isNowPlaying: Bool = false,
         showMoreButton: Bool = true,
         trackNumber: Int? = nil,
+        isMultiSelectMode: Bool = false,
+        isMultiSelected: Bool = false,
         onMore: (() -> Void)? = nil
     ) {
         let activePlaying = isNowPlaying || (HiddenPlayerManager.shared.currentSong?.id == song.id)
         titleLabel.text = song.title
         titleLabel.textColor = activePlaying ? FreqaTheme.accent : FreqaTheme.textPrimary
 
-        if let num = trackNumber {
+        if isMultiSelectMode {
+            selectIconView.isHidden = false
+            indexLabel.isHidden = true
+            let cfg = UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold)
+            selectIconView.image = UIImage(systemName: isMultiSelected ? "checkmark.circle.fill" : "circle", withConfiguration: cfg)
+            selectIconView.tintColor = isMultiSelected ? FreqaTheme.accent : FreqaTheme.textSecondary
+            artworkLeadingConstraint.constant = 48
+            highlightBackdrop.alpha = isMultiSelected ? 0.55 : 0
+        } else if let num = trackNumber {
+            selectIconView.isHidden = true
             indexLabel.isHidden = false
             indexLabel.text = "\(num)"
             indexLabel.textColor = activePlaying ? FreqaTheme.accent : FreqaTheme.textSecondary
             artworkLeadingConstraint.constant = 42
+            highlightBackdrop.alpha = 0
         } else {
+            selectIconView.isHidden = true
             indexLabel.isHidden = true
             artworkLeadingConstraint.constant = 16
+            highlightBackdrop.alpha = 0
         }
 
         eqOverlay.isHidden = !activePlaying
@@ -196,7 +222,7 @@ class SongRowCell: UITableViewCell {
             badgeView.isHidden = true
         }
 
-        moreButton.isHidden = !showMoreButton
+        moreButton.isHidden = isMultiSelectMode || !showMoreButton
         onMoreTapped = onMore
 
         ImageLoader.shared.load(

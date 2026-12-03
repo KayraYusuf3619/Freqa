@@ -19,6 +19,20 @@ jobs:
     - name: Generate Xcode Project
       run: xcodegen generate
 
+    - name: Run Automated Unit & UI Smoke Tests (iOS Simulator)
+      run: |
+        set -euo pipefail
+        SIM_ID=$(xcrun simctl list devices available | grep "iPhone " | head -n 1 | grep -oE "[A-F0-9-]{36}")
+        echo "Using iOS Simulator UUID: ${SIM_ID}"
+        xcodebuild test \
+          -project Freqa.xcodeproj \
+          -scheme Freqa \
+          -destination "platform=iOS Simulator,id=${SIM_ID}" \
+          -derivedDataPath build-test \
+          CODE_SIGN_IDENTITY="" \
+          CODE_SIGNING_REQUIRED=NO \
+          CODE_SIGNING_ALLOWED=NO
+
     - name: Build Unsigned IPA
       run: |
         set -euo pipefail
@@ -49,15 +63,15 @@ jobs:
       run: |
         RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
         if [ "${{ job.status }}" = "success" ]; then
-          curl -sS -H "Title: Freqa v3.3.1 IPA Ready" \
+          curl -sS -H "Title: Freqa v3.3.2 IPA Ready" \
             -H "Tags: musical_note,white_check_mark" \
             -H "Click: ${RUN_URL}" \
-            -d "Freqa v3.3.1 (fast playback, fixed downloads, persistent sort, full-bleed hero & animated lyrics) IPA ready!" \
+            -d "Freqa v3.3.2 passed all Simulator tests + IPA build! Fixed wrong-song bug, added Offline Playlists & Multi-Select + Select All." \
             "https://ntfy.sh/freqa-bildirim-gemini-3619" || true
         else
           curl -sS -H "Title: Freqa Build Failed" \
             -H "Tags: warning" \
             -H "Click: ${RUN_URL}" \
-            -d "Freqa iOS IPA build failed (${{ job.status }}). Check logs in GitHub Actions." \
+            -d "Freqa v3.3.2 test/build failed (${{ job.status }}). Check logs in GitHub Actions." \
             "https://ntfy.sh/freqa-bildirim-gemini-3619" || true
         fi

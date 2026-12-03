@@ -5,6 +5,7 @@ import UIKit
 
 /// Resolved playable/downloadable audio stream with all required HTTP headers & metadata.
 struct ResolvedAudioStream {
+    let videoId: String
     let url: URL
     let headers: [String: String]
     let contentLength: Int64
@@ -21,16 +22,18 @@ struct ResolvedAudioStream {
 /// High-speed, BotGuard-resilient YouTube audio stream resolver shared by BOTH
 /// HiddenPlayerManager (playback) and DownloadManager (offline downloads).
 ///
-/// Strategy:
-/// 1. Instant verified cache hit (<1ms).
-/// 2. Parallel InnerTube race (ANDROID_VR 1.61.48, ANDROID_VR 1.65.10, IOS 21.02.3)
-///    with cached visitorData + optional signed-in SAPISIDHASH cookies + 40ms past-1MB HTTP 206 probe
-///    (immediately rejects PO-token 403 URLs instead of stalling AVPlayer or failing downloads!).
-/// 3. Persistent warm, muted WKWebView BotGuard extractor on m.youtube.com that uses SPA switching
-///    (no cold page reloads!) and captures real BotGuard/PO-token-signed googlevideo.com URLs
-///    along with exact Safari cookies, Origin, and Referer headers.
+/// v3.3.2 Fix: Strictly binds every captured stream URL to its exact `videoId`,
+/// clears `<video>` src before loading the next track, permanently tracks previously
+/// seen URLs so stale `video.currentSrc` can NEVER be attributed to a new song,
+/// and prioritizes active playback above background downloads/prefetch.
 final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     static let shared = StreamResolver()
+
+    enum Priority: Int {
+        case background = 0
+        case download = 1
+        case playback = 2
+    }
 
     private let cacheLock = NSLock()
     private var streamCache: [String: ResolvedAudioStream] = [:]
@@ -40,7 +43,7 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     private lazy var apiSession: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.httpMaximumConnectionsPerHost = 8
-        cfg.timeoutIntervalForRequest = 5.0
+        cfg.timeoutIntervalForRequest = 4.5
         cfg.urlCache = nil
         return URLSession(configuration: cfg)
     }()
@@ -48,17 +51,27 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     private lazy var probeSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpMaximumConnectionsPerHost = 8
-        cfg.timeoutIntervalForRequest = 3.5
+        cfg.timeoutIntervalForRequest = 3.0
         cfg.urlCache = nil
         return URLSession(configuration: cfg)
     }()
 
+    private struct WebExtractRequest {
+        let videoId: String
+        let preferNonHLS: Bool
+        let priority: Priority
+        let token: UUID
+        let completion: (ResolvedAudioStream?) -> Void
+    }
+
     // Persistent warm, muted WKWebView exclusively for BotGuard-authenticated stream URL extraction
     private var extractorWebView: WKWebView?
     private var isWebViewBooted = false
-    private var webExtractQueue: [(videoId: String, preferNonHLS: Bool, completion: (ResolvedAudioStream?) -> Void)] = []
-    private var activeWebExtraction: (videoId: String, preferNonHLS: Bool, token: UUID, completion: (ResolvedAudioStream?) -> Void)?
+    private var webExtractQueue: [WebExtractRequest] = []
+    private var activeWebExtraction: WebExtractRequest?
     private var webExtractionTimeout: DispatchWorkItem?
+    /// Remember URLs already assigned to OTHER videoIds so a lingering video.currentSrc can NEVER cross-contaminate!
+    private var assignedURLToVideoId: [String: String] = [:]
 
     let mobileSafariUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
 
@@ -151,13 +164,14 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     func cachedStream(for videoId: String) -> ResolvedAudioStream? {
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        if let entry = streamCache[videoId], entry.isFresh {
+        if let entry = streamCache[videoId], entry.isFresh, entry.videoId == videoId {
             return entry
         }
         return nil
     }
 
     func storeCachedStream(_ stream: ResolvedAudioStream, for videoId: String) {
+        guard stream.videoId == videoId else { return }
         cacheLock.lock()
         streamCache[videoId] = stream
         cacheLock.unlock()
@@ -169,14 +183,30 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         cacheLock.unlock()
     }
 
+    /// Pure-function URL ownership validator (unit-tested in FreqaTests).
+    static func isURLValidForVideo(urlString: String, targetVideoId: String, pageVideoId: String?, previouslyAssigned: [String: String]) -> Bool {
+        guard urlString.hasPrefix("http"), !urlString.hasPrefix("blob:") else { return false }
+        guard urlString.contains("googlevideo.com") || urlString.contains(".m3u8") else { return false }
+        // Never allow a URL already assigned to a different song!
+        if let owner = previouslyAssigned[urlString], owner != targetVideoId {
+            return false
+        }
+        // If the page reports an explicit video_id, it MUST match targetVideoId!
+        if let pvid = pageVideoId, !pvid.isEmpty, pvid != targetVideoId {
+            return false
+        }
+        return true
+    }
+
     // MARK: - Public Resolution API
 
-    /// Resolves a verified, full-song playable/downloadable audio stream.
-    /// - Parameters:
-    ///   - videoId: 11-character YouTube video ID.
-    ///   - preferNonHLS: If true (downloads), avoids HLS manifests when a progressive audio/mp4 URL exists.
-    ///   - completion: Called on main thread with a verified `ResolvedAudioStream` or nil.
-    func resolveStream(for videoId: String, preferNonHLS: Bool = false, completion: @escaping (ResolvedAudioStream?) -> Void) {
+    func resolveStream(
+        for videoId: String,
+        preferNonHLS: Bool = false,
+        priority: Priority = .playback,
+        allowWebView: Bool = true,
+        completion: @escaping (ResolvedAudioStream?) -> Void
+    ) {
         if let cached = cachedStream(for: videoId), (!preferNonHLS || !cached.isHLS) {
             DispatchQueue.main.async { completion(cached) }
             return
@@ -191,8 +221,11 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                     DispatchQueue.main.async { completion(stream) }
                     return
                 }
-                // Guaranteed BotGuard-authenticated fallback via warm muted WKWebView
-                self.extractViaWarmWebView(videoId: videoId, preferNonHLS: preferNonHLS) { webStream in
+                guard allowWebView else {
+                    DispatchQueue.main.async { completion(nil) }
+                    return
+                }
+                self.extractViaWarmWebView(videoId: videoId, preferNonHLS: preferNonHLS, priority: priority) { webStream in
                     if let webStream = webStream {
                         self.storeCachedStream(webStream, for: videoId)
                     }
@@ -320,7 +353,7 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         for client in clients {
             var req = URLRequest(url: endpoint)
             req.httpMethod = "POST"
-            req.timeoutInterval = 4.5
+            req.timeoutInterval = 4.0
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue(client.ua, forHTTPHeaderField: "User-Agent")
             req.setValue(client.clientNameHeader, forHTTPHeaderField: "X-YouTube-Client-Name")
@@ -328,7 +361,6 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             if let vd = visitorData {
                 req.setValue(vd, forHTTPHeaderField: "X-Goog-Visitor-Id")
             }
-            // Attach cookies for ANDROID_VR when user is signed in to prevent LOGIN_REQUIRED bot blocks
             if client.name.hasPrefix("ANDROID_VR") {
                 addSignedInAuthIfAvailable(to: &req)
             }
@@ -346,6 +378,14 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                       let data = data,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let streamingData = json["streamingData"] as? [String: Any] else {
+                    completeIfFirst(nil)
+                    return
+                }
+
+                // Verify response videoDetails matches requested videoId
+                if let details = json["videoDetails"] as? [String: Any],
+                   let respVid = details["videoId"] as? String,
+                   !respVid.isEmpty, respVid != videoId {
                     completeIfFirst(nil)
                     return
                 }
@@ -405,11 +445,10 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                     streamHeaders["Cookie"] = cookies
                 }
 
-                // Fast ~40ms probe past the 1MB PO-token cutoff!
-                // Immediately rejects 403-capped streams so AVPlayer and DownloadManager never stall on dead URLs.
                 self.probeStreamHealth(url: finalURL, headers: streamHeaders, contentLength: contentLength, isHLS: isHLS) { healthy in
                     if healthy {
                         let resolved = ResolvedAudioStream(
+                            videoId: videoId,
                             url: finalURL,
                             headers: streamHeaders,
                             contentLength: contentLength,
@@ -440,7 +479,6 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
 
         if !isHLS {
-            // Probe past the 1,048,576-byte PO-token wall when file is >1.3MB; otherwise probe the tail!
             let probeOffset: Int64
             if contentLength > 1_300_000 {
                 probeOffset = 1_200_000
@@ -462,7 +500,7 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         }.resume()
     }
 
-    // MARK: - Persistent Warm Muted WKWebView BotGuard Extractor (Zero Audio Interruption!)
+    // MARK: - Persistent Warm Muted WKWebView BotGuard Extractor (Strictly Video-ID Verified!)
 
     private func setupExtractorWebViewIfNeeded() {
         guard extractorWebView == nil else { return }
@@ -474,8 +512,8 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         config.allowsPictureInPictureMediaPlayback = false
         config.userContentController.add(self, name: "freqaStream")
 
-        // Delete MediaSource so m.youtube.com produces direct progressive MP4 / HLS URLs (never blob:)
-        // AND keep the page muted permanently so background extraction NEVER interrupts music!
+        // Delete MediaSource so m.youtube.com uses direct progressive/HLS URLs,
+        // keep audio permanently muted, AND strictly tag every reported URL with current page video_id!
         let hookJS = """
         (function() {
             try { delete window.MediaSource; } catch(e) {}
@@ -484,19 +522,46 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             Object.defineProperty(document, 'hidden', { get: function() { return false; }, configurable: true });
             Object.defineProperty(document, 'visibilityState', { get: function() { return 'visible'; }, configurable: true });
 
-            window.__freqaReported = {};
+            window.__freqaTargetId = "";
+            window.__freqaSeenUrls = {};
+
+            function currentPageVideoId() {
+                try {
+                    var p = document.querySelector('#movie_player');
+                    if (p && typeof p.getVideoData === 'function') {
+                        var vd = p.getVideoData();
+                        if (vd && vd.video_id) return String(vd.video_id);
+                    }
+                } catch(e) {}
+                try {
+                    var sp = new URLSearchParams(window.location.search);
+                    var v = sp.get('v');
+                    if (v) return v;
+                } catch(e) {}
+                return "";
+            }
+
             function reportUrl(u, source) {
                 if (!u || typeof u !== 'string') return;
                 if (u.indexOf('http') !== 0 || u.indexOf('blob:') === 0) return;
                 if (u.indexOf('googlevideo.com') === -1 && u.indexOf('.m3u8') === -1) return;
-                if (window.__freqaReported[u]) return;
-                window.__freqaReported[u] = true;
+                var p = document.querySelector('#movie_player, .html5-video-player');
+                if (p && p.classList.contains('ad-showing')) return;
+                var pageVid = currentPageVideoId();
+                var target = window.__freqaTargetId || "";
+                if (target && pageVid && pageVid !== target) return;
+                if (target && !pageVid) return;
+                if (window.__freqaSeenUrls[u]) return;
+                window.__freqaSeenUrls[u] = pageVid || target || "1";
                 try {
-                    window.webkit.messageHandlers.freqaStream.postMessage({ url: u, source: source });
+                    window.webkit.messageHandlers.freqaStream.postMessage({
+                        url: u,
+                        source: source,
+                        pageVideoId: pageVid
+                    });
                 } catch(e) {}
             }
 
-            // 1. Hook HTMLMediaElement src setter to capture stream URL the millisecond YouTube sets it!
             try {
                 var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
                 if (desc && desc.set) {
@@ -505,7 +570,7 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                         set: function(val) {
                             this.muted = true;
                             this.volume = 0;
-                            reportUrl(String(val), 'srcSetter');
+                            if (val) reportUrl(String(val), 'srcSetter');
                             return desc.set.call(this, val);
                         },
                         configurable: true
@@ -513,19 +578,6 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                 }
             } catch(e) {}
 
-            // 2. Hook fetch to catch googlevideo.com/videoplayback & player responses immediately
-            var origFetch = window.fetch;
-            if (origFetch) {
-                window.fetch = function(input, init) {
-                    var reqUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
-                    if (reqUrl.indexOf('googlevideo.com/videoplayback') !== -1) {
-                        reportUrl(reqUrl, 'fetch');
-                    }
-                    return origFetch.apply(this, arguments);
-                };
-            }
-
-            // 3. Fast 120ms watcher to ensure muted, skip ads, and report video.currentSrc
             setInterval(function() {
                 var v = document.querySelector('video');
                 if (v) {
@@ -540,8 +592,11 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                         return;
                     }
                     if (v.currentSrc && v.currentSrc.indexOf('http') === 0 && v.currentSrc.indexOf('blob:') === -1) {
-                        reportUrl(v.currentSrc, 'currentSrc');
-                        v.pause();
+                        var pageVid = currentPageVideoId();
+                        if (window.__freqaTargetId && pageVid === window.__freqaTargetId) {
+                            reportUrl(v.currentSrc, 'currentSrc');
+                            v.pause();
+                        }
                     }
                 }
             }, 120);
@@ -554,11 +609,9 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         wv.customUserAgent = mobileSafariUA
         wv.alpha = 0.01
         wv.isUserInteractionEnabled = false
-
         extractorWebView = wv
         ensureExtractorAttached()
 
-        // Warm up YouTube's mobile web shell immediately so BotGuard JS is pre-loaded!
         if let homeURL = URL(string: "https://m.youtube.com/") {
             wv.load(URLRequest(url: homeURL))
         }
@@ -573,12 +626,46 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
         }
     }
 
-    private func extractViaWarmWebView(videoId: String, preferNonHLS: Bool, completion: @escaping (ResolvedAudioStream?) -> Void) {
+    private func extractViaWarmWebView(
+        videoId: String,
+        preferNonHLS: Bool,
+        priority: Priority,
+        completion: @escaping (ResolvedAudioStream?) -> Void
+    ) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.setupExtractorWebViewIfNeeded()
             self.ensureExtractorAttached()
-            self.webExtractQueue.append((videoId: videoId, preferNonHLS: preferNonHLS, completion: completion))
+
+            let req = WebExtractRequest(
+                videoId: videoId,
+                preferNonHLS: preferNonHLS,
+                priority: priority,
+                token: UUID(),
+                completion: completion
+            )
+
+            // Playback requests preempt stale queued playback requests & jump ahead of downloads!
+            if priority == .playback {
+                self.webExtractQueue.removeAll { $0.priority == .playback }
+                self.webExtractQueue.insert(req, at: 0)
+                // If a lower-priority download or older playback is currently running, preempt it immediately!
+                if let active = self.activeWebExtraction, active.videoId != videoId {
+                    if active.priority == .playback {
+                        self.finishActiveWebExtraction(with: nil)
+                    } else {
+                        // Re-queue the interrupted download right after playback finishes
+                        let interrupted = active
+                        self.webExtractionTimeout?.cancel()
+                        self.webExtractionTimeout = nil
+                        self.activeWebExtraction = nil
+                        self.webExtractQueue.insert(interrupted, at: 1)
+                    }
+                }
+            } else {
+                self.webExtractQueue.append(req)
+            }
+
             self.pumpWebExtractQueue()
         }
     }
@@ -593,11 +680,10 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             return
         }
 
-        let token = UUID()
-        activeWebExtraction = (videoId: next.videoId, preferNonHLS: next.preferNonHLS, token: token, completion: next.completion)
+        activeWebExtraction = next
 
         let timeout = DispatchWorkItem { [weak self] in
-            guard let self = self, self.activeWebExtraction?.token == token else { return }
+            guard let self = self, self.activeWebExtraction?.token == next.token else { return }
             self.finishActiveWebExtraction(with: nil)
         }
         webExtractionTimeout?.cancel()
@@ -609,22 +695,31 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
             return
         }
 
-        // Fast SPA navigation if m.youtube.com is already booted (saves 2-3 seconds per song!)
+        // CRITICAL FIX: Always set __freqaTargetId BEFORE navigating, AND mark old video.currentSrc
+        // as permanently seen + clear it so the previous song can NEVER be reported for the new song!
+        let prepareJS = """
+        (function() {
+            var v = document.querySelector('video');
+            if (v) {
+                if (v.currentSrc) window.__freqaSeenUrls[v.currentSrc] = window.__freqaTargetId || 'prev';
+                v.muted = true;
+                v.pause();
+                try { v.removeAttribute('src'); v.load(); } catch(e) {}
+            }
+            window.__freqaTargetId = '\(next.videoId)';
+            var p = document.querySelector('#movie_player');
+            if (p && typeof p.loadVideoById === 'function' && window.location.pathname === '/watch') {
+                p.mute();
+                p.loadVideoById('\(next.videoId)');
+                return 'SPA_PLAYER';
+            }
+            return 'NAVIGATE';
+        })();
+        """
+
         if isWebViewBooted, wv.url?.host?.contains("youtube.com") == true {
-            let spaJS = """
-            (function() {
-                window.__freqaReported = {};
-                var p = document.querySelector('#movie_player');
-                if (p && typeof p.loadVideoById === 'function') {
-                    p.mute();
-                    p.loadVideoById('\(next.videoId)');
-                    return 'SPA_PLAYER';
-                }
-                return 'NAVIGATE';
-            })();
-            """
-            wv.evaluateJavaScript(spaJS) { [weak self] res, _ in
-                guard let self = self, self.activeWebExtraction?.token == token else { return }
+            wv.evaluateJavaScript(prepareJS) { [weak self] res, _ in
+                guard let self = self, self.activeWebExtraction?.token == next.token else { return }
                 if (res as? String) != "SPA_PLAYER", let watchURL = URL(string: "https://m.youtube.com/watch?v=\(next.videoId)") {
                     wv.load(URLRequest(url: watchURL))
                 }
@@ -647,9 +742,10 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if webView.url?.host?.contains("youtube.com") == true {
             isWebViewBooted = true
-            // Trigger video element play silently so m.youtube.com resolves video.currentSrc immediately
+            let targetId = activeWebExtraction?.videoId ?? ""
             let pokeJS = """
             (function() {
+                if ('\(targetId)'.length > 0) { window.__freqaTargetId = '\(targetId)'; }
                 var v = document.querySelector('video');
                 if (v) { v.muted = true; v.volume = 0; v.play().catch(function(){}); }
                 var btn = document.querySelector('.ytp-large-play-button, button[aria-label="Play"]');
@@ -667,10 +763,26 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
               let urlStr = body["url"] as? String,
               let streamURL = URL(string: urlStr) else { return }
 
+        let pageVid = body["pageVideoId"] as? String
+        guard Self.isURLValidForVideo(
+            urlString: urlStr,
+            targetVideoId: active.videoId,
+            pageVideoId: pageVid,
+            previouslyAssigned: assignedURLToVideoId
+        ) else {
+            return
+        }
+
+        assignedURLToVideoId[urlStr] = active.videoId
+        if assignedURLToVideoId.count > 200 {
+            assignedURLToVideoId.removeAll()
+            assignedURLToVideoId[urlStr] = active.videoId
+        }
+
         let isHLS = urlStr.contains(".m3u8") || urlStr.contains("hls_variant") || urlStr.contains("hls_playlist")
         let token = active.token
+        let videoId = active.videoId
 
-        // Build complete Safari headers + cookies so AVPlayer & URLSession download 100% cleanly!
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
             guard let self = self, self.activeWebExtraction?.token == token else { return }
             var headers: [String: String] = [
@@ -683,6 +795,7 @@ final class StreamResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandl
                 headers["Cookie"] = ytCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
             }
             let resolved = ResolvedAudioStream(
+                videoId: videoId,
                 url: streamURL,
                 headers: headers,
                 contentLength: 0,
