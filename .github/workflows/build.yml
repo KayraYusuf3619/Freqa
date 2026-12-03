@@ -63,15 +63,15 @@ jobs:
       run: |
         RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
         if [ "${{ job.status }}" = "success" ]; then
-          curl -sS -H "Title: Freqa v3.3.2 IPA Ready" \
+          curl -sS -H "Title: Freqa v3.3.3 IPA Ready" \
             -H "Tags: musical_note,white_check_mark" \
             -H "Click: ${RUN_URL}" \
-            -d "Freqa v3.3.2 passed all Simulator tests + IPA build! Fixed wrong-song bug, added Offline Playlists & Multi-Select + Select All." \
+            -d "Freqa v3.3.3 passed all Simulator tests + IPA build! Fixed Select All -> Delete crash in Library." \
             "https://ntfy.sh/freqa-bildirim-gemini-3619" || true
         else
           curl -sS -H "Title: Freqa Build Failed" \
             -H "Tags: warning" \
             -H "Click: ${RUN_URL}" \
-            -d "Freqa v3.3.2 test/build failed (${{ job.status }}). Check logs in GitHub Actions." \
+            -d "Freqa v3.3.3 test/build failed (${{ job.status }}). Check logs in GitHub Actions." \
             "https://ntfy.sh/freqa-bildirim-gemini-3619" || true
         fi

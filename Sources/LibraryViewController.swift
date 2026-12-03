@@ -44,6 +44,11 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     var sortOption: LibrarySortOption = .recent
     var filterText: String = ""
 
+    // Thread-safe / layout-safe UI snapshots read exclusively by UITableViewDataSource
+    private var displayedSongs: [Song] = []
+    private var displayedPlaylists: [Playlist] = []
+    private var displayedArtists: [String] = []
+
     private var activeTab: LibraryTab {
         return LibraryTab(rawValue: selectedSegmentIndex) ?? .liked
     }
@@ -67,6 +72,8 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         setupSearch()
         setupUI()
         setupBulkActionBar()
+        downloadedSongs = DownloadManager.shared.getDownloadedSongs()
+        reloadTableAndEmptyState()
 
         NotificationCenter.default.addObserver(self, selector: #selector(reloadAllData), name: .downloadCompleted, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(updateDownloadStatusBar), name: DownloadManager.queueStateChangedNotification, object: nil)
@@ -441,17 +448,19 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         btn.addTarget(self, action: action, for: .touchUpInside)
     }
 
-    private func currentSelectableSongs() -> [Song] {
-        switch activeTab {
-        case .liked: return filteredLikedSongs()
-        case .downloads: return filteredDownloads()
-        case .local: return filteredLocalFiles()
-        default: return []
-        }
+    func selectLibraryTab(index: Int) {
+        selectedSegmentIndex = index
+        filterPillBar.select(index: index, animated: false, notify: false)
+        exitMultiSelect()
+        reloadTableAndEmptyState()
     }
 
-    private func currentSelectedSongs() -> [Song] {
-        return currentSelectableSongs().filter { selectedSongIds.contains($0.id) }
+    func currentSelectableSongs() -> [Song] {
+        return supportsMultiSelect ? displayedSongs : []
+    }
+
+    func currentSelectedSongs() -> [Song] {
+        return displayedSongs.filter { selectedSongIds.contains($0.id) }
     }
 
     @objc private func toggleMultiSelectMode() {
@@ -463,7 +472,7 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         }
     }
 
-    private func enterMultiSelect() {
+    func enterMultiSelect() {
         guard supportsMultiSelect, !currentSelectableSongs().isEmpty else { return }
         isMultiSelectMode = true
         selectedSongIds.removeAll()
@@ -471,7 +480,7 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         tableView.reloadData()
     }
 
-    private func exitMultiSelect() {
+    func exitMultiSelect() {
         guard isMultiSelectMode else { return }
         isMultiSelectMode = false
         selectedSongIds.removeAll()
@@ -479,7 +488,7 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         tableView.reloadData()
     }
 
-    @objc private func toggleSelectAllTapped() {
+    @objc func toggleSelectAllTapped() {
         FreqaHaptics.select()
         let all = currentSelectableSongs()
         if selectedSongIds.count == all.count && !all.isEmpty {
@@ -576,39 +585,56 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
 
         let alert = UIAlertController(title: actionName + "?", message: "This action cannot be undone.", preferredStyle: .actionSheet)
         alert.addAction(UIAlertAction(title: actionName, style: .destructive) { [weak self] _ in
-            guard let self = self else { return }
-            switch self.activeTab {
-            case .downloads:
-                for s in picked { DownloadManager.shared.deleteDownload(for: s) }
-            case .liked:
-                for s in picked { if LibraryStore.shared.isLiked(s.id) { LibraryStore.shared.toggleLike(s) } }
-            case .local:
-                for s in picked { LibraryStore.shared.deleteLocalImportedSong(s) }
-            default:
-                break
-            }
-            self.exitMultiSelect()
-            self.reloadAllData()
-            SongContextMenu.showToast("Removed \(picked.count) track(s)", in: self)
+            self?.performBulkDelete(songs: picked)
         })
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         if let pop = alert.popoverPresentationController {
             pop.sourceView = bulkDeleteBtn
+            pop.sourceRect = bulkDeleteBtn.bounds
         }
         present(alert, animated: true)
+    }
+
+    func performBulkDelete(songs picked: [Song]) {
+        guard !picked.isEmpty else { return }
+        let ids = Set(picked.map { $0.id })
+
+        // Exit multi-select mode cleanly before mutating backing stores or posting notifications
+        isMultiSelectMode = false
+        selectedSongIds.removeAll()
+        updateMultiSelectChrome()
+
+        switch activeTab {
+        case .downloads:
+            DownloadManager.shared.deleteDownloads(for: picked)
+        case .liked:
+            LibraryStore.shared.removeLikedSongs(ids: ids)
+        case .local:
+            LibraryStore.shared.deleteLocalImportedSongs(ids: ids)
+        default:
+            break
+        }
+
+        reloadAllData()
+        SongContextMenu.showToast("Removed \(picked.count) track(s)", in: self)
     }
 
     @objc private func updateDownloadStatusBar() {
         let active = DownloadManager.shared.activeAndQueuedCount
         let paused = DownloadManager.shared.isDownloadQueuePaused
         let shouldShow = active > 0
-        downloadBarHeightConstraint.constant = shouldShow ? 44 : 0
+        let targetHeight: CGFloat = shouldShow ? 44 : 0
+        let heightChanged = downloadBarHeightConstraint.constant != targetHeight
+
+        downloadBarHeightConstraint.constant = targetHeight
         downloadStatusBar.isHidden = !shouldShow
         if shouldShow {
             downloadStatusLabel.text = paused ? "Downloads Paused (\(active) left)" : "Downloading \(active) track(s)..."
             downloadPauseButton.setTitle(paused ? "Resume" : "Pause", for: .normal)
         }
-        UIView.animate(withDuration: 0.22) { self.view.layoutIfNeeded() }
+        if heightChanged {
+            UIView.animate(withDuration: 0.22) { self.view.layoutIfNeeded() }
+        }
     }
 
     @objc private func togglePauseDownloads() {
@@ -628,44 +654,66 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         SongContextMenu.showToast("All downloads stopped", in: self)
     }
 
-    @objc private func reloadAllData() {
+    @objc func reloadAllData() {
         downloadedSongs = DownloadManager.shared.getDownloadedSongs()
+        reloadTableAndEmptyState()
         setupNavButtons()
         updateDownloadStatusBar()
-        reloadTableAndEmptyState()
     }
 
-    private func reloadTableAndEmptyState() {
+    func reloadTableAndEmptyState() {
         let count: Int
         let emptySpec: (String, String, String)?
         let unit: String
         switch activeTab {
         case .liked:
-            count = filteredLikedSongs().count
+            displayedSongs = filteredLikedSongs()
+            displayedPlaylists = []
+            displayedArtists = []
+            count = displayedSongs.count
             unit = "tracks"
             emptySpec = count == 0 ? ("heart", "No Liked Songs Yet", "Tap the heart icon on any song to build your favorites.") : nil
         case .playlists:
-            count = filteredPlaylists().count
+            displayedPlaylists = filteredPlaylists()
+            displayedSongs = []
+            displayedArtists = []
+            count = displayedPlaylists.count
             unit = "playlists"
             emptySpec = count == 0 ? ("music.note.list", "No Playlists Yet", "Tap '+' above to create a playlist or 'Sign In' to sync YouTube Music.") : nil
         case .offlinePlaylists:
-            count = filteredOfflinePlaylists().count
+            displayedPlaylists = filteredOfflinePlaylists()
+            displayedSongs = []
+            displayedArtists = []
+            count = displayedPlaylists.count
             unit = "offline playlists"
             emptySpec = count == 0 ? ("icloud.slash", "No Offline Playlists Yet", "Download songs from a playlist, or tap '+' → Create Offline Playlist from Downloads.") : nil
         case .downloads:
-            count = filteredDownloads().count
+            displayedSongs = filteredDownloads()
+            displayedPlaylists = []
+            displayedArtists = []
+            count = displayedSongs.count
             unit = "tracks"
             emptySpec = count == 0 ? ("arrow.down.circle", "No Offline Downloads", "Download tracks or playlists to listen completely offline.") : nil
         case .local:
-            count = filteredLocalFiles().count
+            displayedSongs = filteredLocalFiles()
+            displayedPlaylists = []
+            displayedArtists = []
+            count = displayedSongs.count
             unit = "tracks"
             emptySpec = count == 0 ? ("folder.badge.plus", "No Local Audio Files", "Tap '+' above to import MP3, M4A, WAV, or FLAC files.") : nil
         case .artists:
-            count = filteredArtists().count
+            displayedArtists = filteredArtists()
+            displayedSongs = []
+            displayedPlaylists = []
+            count = displayedArtists.count
             unit = "artists"
             emptySpec = count == 0 ? ("person.crop.circle", "No Followed Artists", "Open any artist page and tap Follow to keep them here.") : nil
         }
 
+        if isMultiSelectMode && displayedSongs.isEmpty {
+            isMultiSelectMode = false
+            selectedSongIds.removeAll()
+        }
         if !isMultiSelectMode {
             countMetaLabel.text = "\(count) \(unit)"
         }
@@ -744,12 +792,9 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     // MARK: - UITableViewDataSource
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         switch activeTab {
-        case .liked: return filteredLikedSongs().count
-        case .playlists: return filteredPlaylists().count
-        case .offlinePlaylists: return filteredOfflinePlaylists().count
-        case .downloads: return filteredDownloads().count
-        case .local: return filteredLocalFiles().count
-        case .artists: return filteredArtists().count
+        case .liked, .downloads, .local: return displayedSongs.count
+        case .playlists, .offlinePlaylists: return displayedPlaylists.count
+        case .artists: return displayedArtists.count
         }
     }
 
@@ -758,7 +803,8 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
 
         switch activeTab {
         case .liked, .downloads, .local:
-            let song = currentSelectableSongs()[indexPath.row]
+            guard indexPath.row < displayedSongs.count else { return UITableViewCell() }
+            let song = displayedSongs[indexPath.row]
             let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
             cell.configure(
                 with: song,
@@ -771,16 +817,9 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
             }
             return cell
 
-        case .playlists:
-            let pl = filteredPlaylists()[indexPath.row]
-            let cell = tableView.dequeueReusableCell(withIdentifier: PlaylistRowCell.reuseId, for: indexPath) as! PlaylistRowCell
-            cell.configure(with: pl) { [weak self] in
-                self?.presentPlaylistCoverOptions(for: pl)
-            }
-            return cell
-
-        case .offlinePlaylists:
-            let pl = filteredOfflinePlaylists()[indexPath.row]
+        case .playlists, .offlinePlaylists:
+            guard indexPath.row < displayedPlaylists.count else { return UITableViewCell() }
+            let pl = displayedPlaylists[indexPath.row]
             let cell = tableView.dequeueReusableCell(withIdentifier: PlaylistRowCell.reuseId, for: indexPath) as! PlaylistRowCell
             cell.configure(with: pl) { [weak self] in
                 self?.presentPlaylistCoverOptions(for: pl)
@@ -788,7 +827,8 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
             return cell
 
         case .artists:
-            let artistName = filteredArtists()[indexPath.row]
+            guard indexPath.row < displayedArtists.count else { return UITableViewCell() }
+            let artistName = displayedArtists[indexPath.row]
             let cell = tableView.dequeueReusableCell(withIdentifier: ArtistLibraryRowCell.reuseId, for: indexPath) as! ArtistLibraryRowCell
             cell.configure(artistName: artistName)
             return cell
@@ -799,9 +839,8 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         tableView.deselectRow(at: indexPath, animated: true)
 
         if isMultiSelectMode && supportsMultiSelect {
-            let items = currentSelectableSongs()
-            guard indexPath.row < items.count else { return }
-            let song = items[indexPath.row]
+            guard indexPath.row < displayedSongs.count else { return }
+            let song = displayedSongs[indexPath.row]
             FreqaHaptics.select()
             if selectedSongIds.contains(song.id) {
                 selectedSongIds.remove(song.id)
@@ -816,34 +855,28 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         FreqaHaptics.light()
         switch activeTab {
         case .liked:
-            let items = filteredLikedSongs()
-            guard indexPath.row < items.count else { return }
-            HiddenPlayerManager.shared.play(song: items[indexPath.row], inQueue: items, contextName: "Liked Songs")
+            guard indexPath.row < displayedSongs.count else { return }
+            HiddenPlayerManager.shared.play(song: displayedSongs[indexPath.row], inQueue: displayedSongs, contextName: "Liked Songs")
         case .playlists:
-            let items = filteredPlaylists()
-            guard indexPath.row < items.count else { return }
+            guard indexPath.row < displayedPlaylists.count else { return }
             let detailVC = PlaylistDetailViewController()
-            detailVC.playlist = items[indexPath.row]
+            detailVC.playlist = displayedPlaylists[indexPath.row]
             navigationController?.pushViewController(detailVC, animated: true)
         case .offlinePlaylists:
-            let items = filteredOfflinePlaylists()
-            guard indexPath.row < items.count else { return }
+            guard indexPath.row < displayedPlaylists.count else { return }
             let detailVC = PlaylistDetailViewController()
-            detailVC.playlist = items[indexPath.row]
+            detailVC.playlist = displayedPlaylists[indexPath.row]
             detailVC.offlineOnlyMode = true
             navigationController?.pushViewController(detailVC, animated: true)
         case .downloads:
-            let items = filteredDownloads()
-            guard indexPath.row < items.count else { return }
-            HiddenPlayerManager.shared.play(song: items[indexPath.row], inQueue: items, contextName: "Offline Downloads")
+            guard indexPath.row < displayedSongs.count else { return }
+            HiddenPlayerManager.shared.play(song: displayedSongs[indexPath.row], inQueue: displayedSongs, contextName: "Offline Downloads")
         case .local:
-            let items = filteredLocalFiles()
-            guard indexPath.row < items.count else { return }
-            HiddenPlayerManager.shared.play(song: items[indexPath.row], inQueue: items, contextName: "Local Files")
+            guard indexPath.row < displayedSongs.count else { return }
+            HiddenPlayerManager.shared.play(song: displayedSongs[indexPath.row], inQueue: displayedSongs, contextName: "Local Files")
         case .artists:
-            let items = filteredArtists()
-            guard indexPath.row < items.count else { return }
-            let artistVC = ArtistViewController(artistName: items[indexPath.row])
+            guard indexPath.row < displayedArtists.count else { return }
+            let artistVC = ArtistViewController(artistName: displayedArtists[indexPath.row])
             navigationController?.pushViewController(artistVC, animated: true)
         }
     }
@@ -856,30 +889,21 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         guard editingStyle == .delete else { return }
         switch activeTab {
         case .liked:
-            let items = filteredLikedSongs()
-            if indexPath.row < items.count { LibraryStore.shared.toggleLike(items[indexPath.row]) }
-        case .playlists:
-            let items = filteredPlaylists()
-            if indexPath.row < items.count, items[indexPath.row].isLocal {
-                LibraryStore.shared.deletePlaylist(id: items[indexPath.row].id)
-            }
-        case .offlinePlaylists:
-            let items = filteredOfflinePlaylists()
-            if indexPath.row < items.count, items[indexPath.row].isLocal {
-                LibraryStore.shared.deletePlaylist(id: items[indexPath.row].id)
-            }
+            guard indexPath.row < displayedSongs.count else { return }
+            LibraryStore.shared.toggleLike(displayedSongs[indexPath.row])
+        case .playlists, .offlinePlaylists:
+            guard indexPath.row < displayedPlaylists.count, displayedPlaylists[indexPath.row].isLocal else { return }
+            LibraryStore.shared.deletePlaylist(id: displayedPlaylists[indexPath.row].id)
         case .downloads:
-            let items = filteredDownloads()
-            if indexPath.row < items.count {
-                DownloadManager.shared.deleteDownload(for: items[indexPath.row])
-                reloadAllData()
-            }
+            guard indexPath.row < displayedSongs.count else { return }
+            DownloadManager.shared.deleteDownload(for: displayedSongs[indexPath.row])
+            reloadAllData()
         case .local:
-            let items = filteredLocalFiles()
-            if indexPath.row < items.count { LibraryStore.shared.deleteLocalImportedSong(items[indexPath.row]) }
+            guard indexPath.row < displayedSongs.count else { return }
+            LibraryStore.shared.deleteLocalImportedSong(displayedSongs[indexPath.row])
         case .artists:
-            let items = filteredArtists()
-            if indexPath.row < items.count { LibraryStore.shared.toggleFollowArtist(items[indexPath.row]) }
+            guard indexPath.row < displayedArtists.count else { return }
+            LibraryStore.shared.toggleFollowArtist(displayedArtists[indexPath.row])
         }
     }
 }
@@ -1640,6 +1664,7 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        guard indexPath.row < songs.count else { return UITableViewCell() }
         let cell = tableView.dequeueReusableCell(withIdentifier: SongRowCell.reuseId, for: indexPath) as! SongRowCell
         let song = songs[indexPath.row]
         let isNowPlaying = HiddenPlayerManager.shared.currentSong?.id == song.id
@@ -1657,6 +1682,7 @@ class PlaylistDetailViewController: UIViewController, UITableViewDelegate, UITab
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
+        guard indexPath.row < songs.count else { return }
         let song = songs[indexPath.row]
         if isMultiSelectMode {
             FreqaHaptics.select()

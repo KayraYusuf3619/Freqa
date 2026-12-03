@@ -177,4 +177,112 @@ final class FreqaTests: XCTestCase {
             vc.view.layoutIfNeeded()
         }
     }
+
+    // MARK: - 6. Multi-Select -> Select All -> Delete Regression Tests
+
+    func testLibrarySelectAllAndBulkDeleteLikedSongsDoesNotCrash() {
+        let existingLiked = LibraryStore.shared.likedSongs
+        defer {
+            // Restore original liked songs after test
+            let currentIds = Set(LibraryStore.shared.likedSongs.map { $0.id })
+            if !currentIds.isEmpty {
+                LibraryStore.shared.removeLikedSongs(ids: currentIds)
+            }
+            for s in existingLiked.reversed() {
+                if !LibraryStore.shared.isLiked(s.id) {
+                    LibraryStore.shared.toggleLike(s)
+                }
+            }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        }
+
+        // Start clean and seed 5 liked songs
+        let seedIds = Set(existingLiked.map { $0.id })
+        if !seedIds.isEmpty {
+            LibraryStore.shared.removeLikedSongs(ids: seedIds)
+        }
+        let testSongs = (1...5).map { i in
+            Song(id: "LIKE_DEL_\(i)", title: "Liked Track \(i)", artist: "Artist \(i)", album: "Album \(i)", coverUrl: nil)
+        }
+        for s in testSongs {
+            LibraryStore.shared.toggleLike(s)
+        }
+
+        let libraryVC = LibraryViewController()
+        libraryVC.loadViewIfNeeded()
+        libraryVC.view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        libraryVC.selectLibraryTab(index: 0) // Liked
+        libraryVC.view.layoutIfNeeded()
+
+        XCTAssertEqual(libraryVC.tableView.numberOfRows(inSection: 0), 5)
+
+        // Materialize visible cells, then Select All -> Bulk Delete
+        _ = libraryVC.tableView(libraryVC.tableView, cellForRowAt: IndexPath(row: 0, section: 0))
+        libraryVC.enterMultiSelect()
+        libraryVC.toggleSelectAllTapped()
+        let picked = libraryVC.currentSelectedSongs()
+        XCTAssertEqual(picked.count, 5)
+
+        libraryVC.performBulkDelete(songs: picked)
+        libraryVC.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+
+        XCTAssertTrue(LibraryStore.shared.likedSongs.isEmpty)
+        XCTAssertEqual(libraryVC.tableView.numberOfRows(inSection: 0), 0)
+    }
+
+    func testLibrarySelectAllAndBulkDeleteDownloadsDoesNotCrash() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let originalDownloads = DownloadManager.shared.getDownloadedSongs()
+        let testSongs = (1...4).map { i in
+            Song(
+                id: "DL_DEL_\(i)",
+                title: "Downloaded Track \(i)",
+                artist: "Artist \(i)",
+                album: "Album \(i)",
+                coverUrl: nil,
+                isDownloaded: true,
+                localFilePath: "DL_DEL_\(i).m4a"
+            )
+        }
+        let dummyData = Data(repeating: 0xAA, count: 32_768)
+        for s in testSongs {
+            if let path = s.localFilePath {
+                try? dummyData.write(to: docs.appendingPathComponent(path))
+            }
+        }
+        defer {
+            for s in testSongs {
+                if let path = s.localFilePath {
+                    try? FileManager.default.removeItem(at: docs.appendingPathComponent(path))
+                }
+            }
+            DownloadManager.shared.setDownloadedRegistryForTesting(originalDownloads)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        }
+
+        DownloadManager.shared.setDownloadedRegistryForTesting(testSongs)
+
+        let libraryVC = LibraryViewController()
+        libraryVC.loadViewIfNeeded()
+        libraryVC.view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        libraryVC.selectLibraryTab(index: 3) // Downloads
+        libraryVC.reloadAllData()
+        libraryVC.view.layoutIfNeeded()
+
+        XCTAssertEqual(libraryVC.tableView.numberOfRows(inSection: 0), 4)
+        _ = libraryVC.tableView(libraryVC.tableView, cellForRowAt: IndexPath(row: 0, section: 0))
+
+        libraryVC.enterMultiSelect()
+        libraryVC.toggleSelectAllTapped()
+        let picked = libraryVC.currentSelectedSongs()
+        XCTAssertEqual(picked.count, 4)
+
+        libraryVC.performBulkDelete(songs: picked)
+        libraryVC.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+
+        XCTAssertTrue(DownloadManager.shared.getDownloadedSongs().isEmpty)
+        XCTAssertEqual(libraryVC.tableView.numberOfRows(inSection: 0), 0)
+    }
 }

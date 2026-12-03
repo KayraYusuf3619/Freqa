@@ -912,15 +912,31 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
     }
 
     func deleteDownload(for song: Song) {
+        deleteDownloads(for: [song])
+    }
+
+    func deleteDownloads(for songsToDelete: [Song]) {
+        let idsToDelete = Set(songsToDelete.map { $0.id })
+        guard !idsToDelete.isEmpty else { return }
+
         var songs = getDownloadedSongs()
-        if let index = songs.firstIndex(where: { $0.id == song.id }) {
-            let fileName = songs[index].localFilePath ?? "\(song.id).m4a"
+        let beforeCount = songs.count
+        for song in songs where idsToDelete.contains(song.id) {
+            let fileName = song.localFilePath ?? "\(song.id).m4a"
             try? FileManager.default.removeItem(at: getDocumentsDirectory().appendingPathComponent(fileName))
             try? FileManager.default.removeItem(at: offlineArtworkDirectory().appendingPathComponent("\(song.id).jpg"))
             try? FileManager.default.removeItem(at: offlineLyricsDirectory().appendingPathComponent("\(song.id).json"))
-            songs.remove(at: index)
-            saveRegistry(songs)
+        }
+        songs.removeAll { idsToDelete.contains($0.id) }
+        guard songs.count != beforeCount else { return }
+
+        saveRegistry(songs)
+        if Thread.isMainThread {
             NotificationCenter.default.post(name: .downloadCompleted, object: nil)
+        } else {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .downloadCompleted, object: nil)
+            }
         }
     }
 
@@ -934,5 +950,9 @@ class DownloadManager: NSObject, URLSessionDownloadDelegate {
         }
         saveRegistry([])
         NotificationCenter.default.post(name: .downloadCompleted, object: nil)
+    }
+
+    func setDownloadedRegistryForTesting(_ songs: [Song]) {
+        saveRegistry(songs)
     }
 }

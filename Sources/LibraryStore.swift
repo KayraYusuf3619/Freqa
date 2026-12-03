@@ -101,6 +101,18 @@ final class LibraryStore {
         }
     }
 
+    func removeLikedSongs(ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let before = likedSongs.count
+        likedSongs.removeAll { ids.contains($0.id) }
+        guard likedSongs.count != before else { return }
+        persist(likedSongs, to: "liked_songs.json")
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .likedSongsUpdated, object: nil)
+            NotificationCenter.default.post(name: .libraryUpdated, object: nil)
+        }
+    }
+
     // MARK: - Custom Playlists
     @discardableResult
     func createPlaylist(title: String, subtitle: String = "Custom Playlist", initialSongs: [Song] = []) -> Playlist {
@@ -475,11 +487,20 @@ final class LibraryStore {
     }
 
     func deleteLocalImportedSong(_ song: Song) {
-        if let relPath = song.localFilePath {
-            let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            try? fileManager.removeItem(at: docs.appendingPathComponent(relPath))
+        deleteLocalImportedSongs(ids: [song.id])
+    }
+
+    func deleteLocalImportedSongs(ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        for song in localImportedSongs where ids.contains(song.id) {
+            if let relPath = song.localFilePath {
+                try? fileManager.removeItem(at: docs.appendingPathComponent(relPath))
+            }
         }
-        localImportedSongs.removeAll { $0.id == song.id }
+        let before = localImportedSongs.count
+        localImportedSongs.removeAll { ids.contains($0.id) }
+        guard localImportedSongs.count != before else { return }
         persist(localImportedSongs, to: "local_imported_songs.json")
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .libraryUpdated, object: nil)
