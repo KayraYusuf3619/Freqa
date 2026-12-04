@@ -305,4 +305,18 @@ final class FreqaTests: XCTestCase {
         XCTAssertEqual(joinCell.textLabel?.text, "Join Freqa Discord")
         XCTAssertEqual(ticketCell.textLabel?.text, "Suggestions & Bug Reports")
     }
+
+    // MARK: - 8. publik Sign-In Gate & Module Tests
+
+    func testPublikGateModuleConfiguration() {
+        XCTAssertEqual(Publik.appSlug, "freqa")
+        XCTAssertFalse(Publik.usesAI)
+        XCTAssertTrue(Publik.appToken.hasPrefix("pat_"), "Bundled publik-app-token.txt must contain a valid pat_ token")
+
+        let gateVC = PublikGateViewController()
+        gateVC.loadViewIfNeeded()
+        gateVC.view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        gateVC.view.layoutIfNeeded()
+        XCTAssertNotNil(gateVC.view)
+    }
 }

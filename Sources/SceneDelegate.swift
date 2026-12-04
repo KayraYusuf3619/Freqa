@@ -9,7 +9,15 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         let window = UIWindow(windowScene: windowScene)
         window.backgroundColor = FreqaTheme.canvas
         window.overrideUserInterfaceStyle = AudioSettingsManager.shared.preferredInterfaceStyle
-        window.rootViewController = MainTabBarController()
+        let gateVC = PublikGateViewController()
+        gateVC.onSignedIn = { [weak window] in
+            guard let window = window else { return }
+            let mainVC = MainTabBarController()
+            UIView.transition(with: window, duration: 0.28, options: .transitionCrossDissolve) {
+                window.rootViewController = mainVC
+            }
+        }
+        window.rootViewController = gateVC
         window.makeKeyAndVisible()
         self.window = window
     }
