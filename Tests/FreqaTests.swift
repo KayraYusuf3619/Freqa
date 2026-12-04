@@ -285,4 +285,24 @@ final class FreqaTests: XCTestCase {
         XCTAssertTrue(DownloadManager.shared.getDownloadedSongs().isEmpty)
         XCTAssertEqual(libraryVC.tableView.numberOfRows(inSection: 0), 0)
     }
+
+    // MARK: - 7. Community Discord Invite & Settings UI Tests
+
+    func testSettingsCommunityDiscordInviteIsValid() {
+        XCTAssertTrue(SettingsViewController.discordInviteURLString.hasPrefix("https://discord.gg/"))
+        XCTAssertNotNil(URL(string: SettingsViewController.discordInviteURLString))
+
+        let settingsVC = SettingsViewController()
+        settingsVC.loadViewIfNeeded()
+        settingsVC.view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        settingsVC.view.layoutIfNeeded()
+
+        XCTAssertEqual(settingsVC.tableView.numberOfSections, 6)
+        XCTAssertEqual(settingsVC.tableView.numberOfRows(inSection: 5), 2)
+
+        let joinCell = settingsVC.tableView(settingsVC.tableView, cellForRowAt: IndexPath(row: 0, section: 5))
+        let ticketCell = settingsVC.tableView(settingsVC.tableView, cellForRowAt: IndexPath(row: 1, section: 5))
+        XCTAssertEqual(joinCell.textLabel?.text, "Join Freqa Discord")
+        XCTAssertEqual(ticketCell.textLabel?.text, "Suggestions & Bug Reports")
+    }
 }

@@ -3,6 +3,8 @@ import WebKit
 import UniformTypeIdentifiers
 
 class SettingsViewController: UIViewController, UITableViewDelegate, UITableViewDataSource, UIDocumentPickerDelegate {
+    static let discordInviteURLString = "https://discord.gg/6tArYatvR9"
+
     let tableView = UITableView(frame: .zero, style: .insetGrouped)
 
     private enum Section: Int, CaseIterable {
@@ -11,6 +13,7 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
         case audioAndData = 2
         case privacyAndStats = 3
         case storageAndSocial = 4
+        case community = 5
 
         var headerTitle: String {
             switch self {
@@ -19,6 +22,7 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
             case .audioAndData: return "Audio Quality & Appearance"
             case .privacyAndStats: return "Privacy & Wrapped"
             case .storageAndSocial: return "Storage & Integrations"
+            case .community: return "Community & Support"
             }
         }
     }
@@ -116,6 +120,7 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
         case .audioAndData: return 4
         case .privacyAndStats: return 3
         case .storageAndSocial: return 5
+        case .community: return 2
         case .none: return 0
         }
     }
@@ -252,6 +257,19 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
                 cell.detailTextLabel?.textColor = hasRPC ? FreqaTheme.accent : UIColor(hex: "5865F2")
             }
 
+        case .community:
+            if indexPath.row == 0 {
+                cell.textLabel?.text = "Join Freqa Discord"
+                cell.imageView?.image = makeSettingsIcon("bubble.left.and.bubble.right.fill", tint: UIColor(hex: "5865F2"))
+                cell.detailTextLabel?.text = "Join Server"
+                cell.detailTextLabel?.textColor = UIColor(hex: "5865F2")
+            } else {
+                cell.textLabel?.text = "Suggestions & Bug Reports"
+                cell.imageView?.image = makeSettingsIcon("ticket.fill", tint: FreqaTheme.accent)
+                cell.detailTextLabel?.text = "Open Ticket"
+                cell.detailTextLabel?.textColor = FreqaTheme.accent
+            }
+
         case .none:
             break
         }
@@ -303,6 +321,12 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
                 clearCache()
             default:
                 handleDiscordTap()
+            }
+        case .community:
+            if indexPath.row == 0 {
+                openDiscordServer()
+            } else {
+                presentCommunitySupportSheet(sourceIndexPath: indexPath)
             }
         case .none:
             break
@@ -474,5 +498,34 @@ class SettingsViewController: UIViewController, UITableViewDelegate, UITableView
             vc.modalPresentationStyle = .pageSheet
             present(vc, animated: true)
         }
+    }
+
+    private func openDiscordServer() {
+        guard let url = URL(string: Self.discordInviteURLString) else { return }
+        UIApplication.shared.open(url)
+    }
+
+    private func presentCommunitySupportSheet(sourceIndexPath: IndexPath) {
+        let sheet = UIAlertController(
+            title: "Freqa Discord Support",
+            message: "Open a private ticket in #suggestions or #support-and-bugs on the official Freqa Discord server.",
+            preferredStyle: .actionSheet
+        )
+        sheet.addAction(UIAlertAction(title: "Join Freqa Discord", style: .default) { [weak self] _ in
+            self?.openDiscordServer()
+        })
+        sheet.addAction(UIAlertAction(title: "Copy Invite Link", style: .default) { [weak self] _ in
+            UIPasteboard.general.string = Self.discordInviteURLString
+            if let self = self {
+                SongContextMenu.showToast("Discord invite copied", in: self)
+            }
+        })
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        if let pop = sheet.popoverPresentationController {
+            let cell = tableView.cellForRow(at: sourceIndexPath)
+            pop.sourceView = cell ?? view
+            pop.sourceRect = cell?.bounds ?? CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+        }
+        present(sheet, animated: true)
     }
 }
