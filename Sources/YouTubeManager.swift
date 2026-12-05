@@ -324,6 +324,71 @@ class YouTubeManager {
         fetchPlaylistPage(browseId: formattedId, continuation: nil, accumulated: [], seenIds: Set<String>(), pageCount: 0, completion: completion)
     }
 
+    /// Returns a writable YouTube playlist ID (without the leading `VL` browse prefix) or nil for system/liked/radio lists.
+    static func editablePlaylistId(from browseId: String) -> String? {
+        let trimmed = browseId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let upper = trimmed.uppercased()
+        if upper == "VLLM" || upper == "VLSE" || upper == "VLLL" || upper.hasPrefix("RD") || upper.hasPrefix("FE") || upper.hasPrefix("LOCAL_") {
+            return nil
+        }
+        let cleanId = trimmed.hasPrefix("VL") ? String(trimmed.dropFirst(2)) : trimmed
+        guard cleanId.hasPrefix("PL") && cleanId.count > 4 else { return nil }
+        return cleanId
+    }
+
+    /// Adds one or more tracks directly to a synced YouTube Music playlist via `browse/edit_playlist`.
+    func addSongs(_ songs: [Song], toYouTubePlaylist browseId: String, completion: @escaping (_ success: Bool, _ addedCount: Int, _ errorMessage: String?) -> Void) {
+        guard UserDefaults.standard.string(forKey: "YTCookies") != nil,
+              UserDefaults.standard.string(forKey: "SAPISID") != nil else {
+            DispatchQueue.main.async { completion(false, 0, "Sign in to YouTube Music first.") }
+            return
+        }
+        guard let playlistId = Self.editablePlaylistId(from: browseId) else {
+            DispatchQueue.main.async { completion(false, 0, "This YouTube playlist cannot be edited.") }
+            return
+        }
+        let validSongs = songs.filter { !$0.isLocalImport && $0.id.count == 11 }
+        guard !validSongs.isEmpty else {
+            DispatchQueue.main.async { completion(false, 0, "Local files can only be added to custom playlists.") }
+            return
+        }
+        guard let url = URL(string: "\(origin)/youtubei/v1/browse/edit_playlist") else {
+            DispatchQueue.main.async { completion(false, 0, "Invalid endpoint.") }
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        addAuthHeaders(to: &request)
+
+        var payload = webMusicContext
+        payload["playlistId"] = playlistId
+        payload["actions"] = validSongs.map { s in
+            return [
+                "addedVideoId": s.id,
+                "action": "ACTION_ADD_VIDEO",
+                "dedupeOption": "DEDUPE_OPTION_SKIP"
+            ]
+        }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        URLSession.shared.dataTask(with: request) { data, response, _ in
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            let status = json?["status"] as? String
+            let hasError = json?["error"] != nil
+            if (200...299).contains(code) && !hasError && (status == nil || status == "STATUS_SUCCEEDED") {
+                LibraryStore.shared.appendCachedTracks(validSongs, forPlaylistId: browseId)
+                DispatchQueue.main.async { completion(true, validSongs.count, nil) }
+            } else {
+                let errMsg = ((json?["error"] as? [String: Any])?["message"] as? String) ?? "YouTube rejected the edit (HTTP \(code))."
+                DispatchQueue.main.async { completion(false, 0, errMsg) }
+            }
+        }.resume()
+    }
+
     private func fetchPlaylistPage(browseId: String, continuation: String?, accumulated: [Song], seenIds: Set<String>, pageCount: Int, completion: @escaping ([Song]) -> Void) {
         guard pageCount < 25 else {
             DispatchQueue.main.async { completion(accumulated) }
@@ -502,12 +567,19 @@ class YouTubeManager {
 
     private func cleanQueryText(_ input: String) -> String {
         var s = input
-        if let parenRange = s.range(of: "\\s*\\([^)]*\\)", options: .regularExpression) {
-            s.removeSubrange(parenRange)
+        s = s.replacingOccurrences(of: "\\s*\\([^)]*\\)", with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: "\\s*\\[[^\\]]*\\]", with: "", options: .regularExpression)
+        let noisePatterns = [
+            "\\s*-\\s*Topic$",
+            "\\bVEVO\\b",
+            "\\bOfficial\\s+(Music\\s+)?(Audio|Video)\\b",
+            "\\bLyric(s)?\\s*Video\\b",
+            "\\bLyrics\\b"
+        ]
+        for pattern in noisePatterns {
+            s = s.replacingOccurrences(of: pattern, with: "", options: [.regularExpression, .caseInsensitive])
         }
-        if let bracketRange = s.range(of: "\\s*\\[[^\\]]*\\]", options: .regularExpression) {
-            s.removeSubrange(bracketRange)
-        }
+        s = s.replacingOccurrences(of: "\\s{2,}", with: " ", options: .regularExpression)
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -580,21 +652,24 @@ class YouTubeManager {
                 return
             }
 
-            // Score synced candidates by closest duration match + title/artist match
-            let syncedCandidates = results.filter { ($0["syncedLyrics"] as? String)?.isEmpty == false }
+            // Score synced candidates by closest duration match + title/artist match, excluding instrumentals
+            let syncedCandidates = results.filter {
+                ($0["syncedLyrics"] as? String)?.isEmpty == false && ($0["instrumental"] as? Bool ?? false) == false
+            }
             if !syncedCandidates.isEmpty {
                 let lowerTitle = titleClean.lowercased()
                 let lowerArtist = artistClean.lowercased()
+                let primaryArtist = (lowerArtist.components(separatedBy: ",").first ?? lowerArtist).trimmingCharacters(in: .whitespaces)
                 let best = syncedCandidates.min { a, b in
                     func score(_ item: [String: Any]) -> Double {
                         var penalty = 0.0
                         if let target = targetDuration, let candDur = item["duration"] as? Double, candDur > 10 {
-                            penalty += abs(candDur - target) * 4.0
+                            penalty += abs(candDur - target) * 5.0
                         }
                         let t = (item["trackName"] as? String ?? "").lowercased()
                         let ar = (item["artistName"] as? String ?? "").lowercased()
                         if t != lowerTitle && !t.contains(lowerTitle) { penalty += 15.0 }
-                        if !lowerArtist.isEmpty && !ar.contains(lowerArtist) && !lowerArtist.contains(ar) { penalty += 12.0 }
+                        if !primaryArtist.isEmpty && !ar.contains(primaryArtist) && !lowerArtist.contains(ar) { penalty += 12.0 }
                         return penalty
                     }
                     return score(a) < score(b)
@@ -689,32 +764,48 @@ class YouTubeManager {
         }.resume()
     }
 
+    private func parseLRCTimestamp(_ tagContent: String) -> Double? {
+        let normalized = tagContent.replacingOccurrences(of: ",", with: ".")
+        let parts = normalized.split(separator: ":")
+        if parts.count == 2, let mins = Double(parts[0]), let secs = Double(parts[1]) {
+            return (mins * 60.0) + secs
+        }
+        if parts.count == 3, let hrs = Double(parts[0]), let mins = Double(parts[1]), let secs = Double(parts[2]) {
+            return (hrs * 3600.0) + (mins * 60.0) + secs
+        }
+        return nil
+    }
+
     func parseLRCWithWordSync(_ lrcString: String) -> [LyricLine] {
         var rawLines: [(time: Double, text: String, inlineWords: [LyricWord])] = []
         let lines = lrcString.components(separatedBy: "\n")
         var lrcOffsetSeconds: Double = 0.0
 
         for line in lines {
-            let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmedLine.lowercased().hasPrefix("[offset:"), let endIdx = trimmedLine.firstIndex(of: "]") {
-                let startIdx = trimmedLine.index(trimmedLine.startIndex, offsetBy: 8)
-                let valStr = String(trimmedLine[startIdx..<endIdx]).trimmingCharacters(in: .whitespaces)
+            var remaining = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if remaining.lowercased().hasPrefix("[offset:"), let endIdx = remaining.firstIndex(of: "]") {
+                let startIdx = remaining.index(remaining.startIndex, offsetBy: 8)
+                let valStr = String(remaining[startIdx..<endIdx]).trimmingCharacters(in: .whitespaces)
                 if let ms = Double(valStr) {
                     lrcOffsetSeconds = ms / 1000.0
                 }
                 continue
             }
-            guard trimmedLine.hasPrefix("["), let bracketEnd = trimmedLine.firstIndex(of: "]") else { continue }
-            let timeStr = String(trimmedLine[trimmedLine.index(after: trimmedLine.startIndex)..<bracketEnd])
-            var lyricText = String(trimmedLine[trimmedLine.index(after: bracketEnd)...]).trimmingCharacters(in: .whitespacesAndNewlines)
 
-            let parts = timeStr.split(separator: ":")
-            guard parts.count == 2, let mins = Double(parts[0]), let secs = Double(parts[1]) else { continue }
-            let lineStart = max(0.0, (mins * 60.0) + secs - lrcOffsetSeconds)
+            // Collect ALL leading [mm:ss.xx] timestamps (handles repeated chorus tags on one line)
+            var timestamps: [Double] = []
+            while remaining.hasPrefix("["), let bracketEnd = remaining.firstIndex(of: "]") {
+                let inner = String(remaining[remaining.index(after: remaining.startIndex)..<bracketEnd])
+                guard let parsedSec = parseLRCTimestamp(inner) else { break }
+                timestamps.append(max(0.0, parsedSec - lrcOffsetSeconds))
+                remaining = String(remaining[remaining.index(after: bracketEnd)...]).trimmingCharacters(in: .whitespaces)
+            }
+            guard !timestamps.isEmpty else { continue }
 
+            var lyricText = remaining
             var inlineWords: [LyricWord] = []
             if lyricText.contains("<") && lyricText.contains(">") {
-                let pattern = "<(\\d{2}):(\\d{2}\\.\\d{1,3})>([^<]*)"
+                let pattern = "<(\\d{1,2}:\\d{2}(?:[.,]\\d{1,3})?)>([^<]*)"
                 if let regex = try? NSRegularExpression(pattern: pattern) {
                     let nsStr = lyricText as NSString
                     let matches = regex.matches(in: lyricText, range: NSRange(location: 0, length: nsStr.length))
@@ -722,11 +813,10 @@ class YouTubeManager {
                     var wordStarts: [Double] = []
 
                     for match in matches {
-                        if let m = Double(nsStr.substring(with: match.range(at: 1))),
-                           let s = Double(nsStr.substring(with: match.range(at: 2))) {
-                            let wText = nsStr.substring(with: match.range(at: 3)).trimmingCharacters(in: .whitespaces)
+                        if let t = parseLRCTimestamp(nsStr.substring(with: match.range(at: 1))) {
+                            let wText = nsStr.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespaces)
                             if !wText.isEmpty {
-                                wordStarts.append((m * 60.0) + s)
+                                wordStarts.append(max(0.0, t - lrcOffsetSeconds))
                                 cleanWords.append(wText)
                             }
                         }
@@ -742,17 +832,24 @@ class YouTubeManager {
                 }
             }
 
-            rawLines.append((time: lineStart, text: lyricText.isEmpty ? "♪" : lyricText, inlineWords: inlineWords))
+            let displayText = lyricText.isEmpty ? "♪" : lyricText
+            for ts in timestamps {
+                let wordsForTs = (timestamps.count == 1) ? inlineWords : []
+                rawLines.append((time: ts, text: displayText, inlineWords: wordsForTs))
+            }
         }
+
+        // Sort chronologically so repeated multi-timestamp chorus lines & out-of-order LRC blocks sync cleanly
+        rawLines.sort { $0.time < $1.time }
 
         var finalLines: [LyricLine] = []
         for i in 0..<rawLines.count {
             let current = rawLines[i]
             let nextTime = (i + 1 < rawLines.count) ? rawLines[i + 1].time : (current.time + 4.5)
-            let lineDuration = max(0.8, min(nextTime - current.time, 6.5))
+            let lineDuration = max(0.8, min(nextTime - current.time, 8.0))
 
             if !current.inlineWords.isEmpty {
-                finalLines.append(LyricLine(timeInSeconds: current.time, duration: lineDuration, text: current.text, words: current.inlineWords))
+                finalLines.append(LyricLine(timeInSeconds: current.time, duration: lineDuration, text: current.text, words: current.inlineWords, isSynced: true))
             } else {
                 let tokens = current.text.split(separator: " ").map(String.init)
                 let totalChars = max(1, tokens.reduce(0) { $0 + $1.count })
@@ -766,26 +863,17 @@ class YouTubeManager {
                     generatedWords.append(LyricWord(startTime: cursor, endTime: cursor + wordDur, text: token))
                     cursor += wordDur
                 }
-                finalLines.append(LyricLine(timeInSeconds: current.time, duration: lineDuration, text: current.text, words: generatedWords))
+                finalLines.append(LyricLine(timeInSeconds: current.time, duration: lineDuration, text: current.text, words: generatedWords, isSynced: true))
             }
         }
         return finalLines
     }
 
     private func buildPlainWordLines(_ plainText: String) -> [LyricLine] {
-        let raw = plainText.components(separatedBy: "\n")
-        return raw.enumerated().map { idx, line in
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            let start = Double(idx) * 3.5
-            let text = trimmed.isEmpty ? "♪" : trimmed
-            let tokens = text.split(separator: " ").map(String.init)
-            var words: [LyricWord] = []
-            let step = 3.0 / Double(max(1, tokens.count))
-            for (wIdx, token) in tokens.enumerated() {
-                let st = start + (Double(wIdx) * step)
-                words.append(LyricWord(startTime: st, endTime: st + step, text: token))
-            }
-            return LyricLine(timeInSeconds: start, duration: 3.5, text: text, words: words)
+        return plainText.components(separatedBy: "\n").compactMap { rawLine in
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return LyricLine(timeInSeconds: -1, duration: 0, text: trimmed, words: [], isSynced: false)
         }
     }
 
@@ -928,6 +1016,7 @@ class YouTubeManager {
                     var title = "Unknown"
                     var artist = "Unknown Artist"
                     var album: String?
+                    var duration: String?
                     var rawThumbUrl: String?
 
                     func findId(in subNode: Any) -> String? {
@@ -941,6 +1030,20 @@ class YouTubeManager {
                     }
                     videoId = findId(in: item)
 
+                    if let fixedColumns = item["fixedColumns"] as? [[String: Any]] {
+                        for col in fixedColumns {
+                            if let runs = ((col["musicResponsiveListItemFixedColumnRenderer"] as? [String: Any])?["text"] as? [String: Any])?["runs"] as? [[String: Any]] {
+                                for run in runs {
+                                    if let txt = (run["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                       txt.range(of: "^\\d{1,2}:\\d{2}(:\\d{2})?$", options: .regularExpression) != nil {
+                                        duration = txt
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     if let flexColumns = item["flexColumns"] as? [[String: Any]] {
                         if flexColumns.count > 0,
                            let runs = ((flexColumns[0]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any])?["text"] as? [String: Any])?["runs"] as? [[String: Any]],
@@ -952,6 +1055,11 @@ class YouTubeManager {
                             let parsed = extractArtistAndAlbum(from: subtitleRuns)
                             artist = parsed.artist
                             album = parsed.album
+                            if duration == nil {
+                                duration = subtitleRuns.compactMap { $0["text"] as? String }.first {
+                                    $0.trimmingCharacters(in: .whitespacesAndNewlines).range(of: "^\\d{1,2}:\\d{2}(:\\d{2})?$", options: .regularExpression) != nil
+                                }?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
                         }
                         if album == nil && flexColumns.count > 2,
                            let albumRuns = ((flexColumns[2]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any])?["text"] as? [String: Any])?["runs"] as? [[String: Any]],
@@ -981,7 +1089,7 @@ class YouTubeManager {
                         let downloaded = DownloadManager.shared.isSongDownloaded(vid)
                         let liked = LibraryStore.shared.isLiked(vid)
                         let coverUrl = safeCoverUrl(from: rawThumbUrl, videoId: vid, targetSize: 600)
-                        songs.append(Song(id: vid, title: title, artist: artist, album: album, coverUrl: coverUrl, duration: nil, isDownloaded: downloaded, isLiked: liked, localFilePath: downloaded ? "\(vid).m4a" : nil))
+                        songs.append(Song(id: vid, title: title, artist: artist, album: album, coverUrl: coverUrl, duration: duration, isDownloaded: downloaded, isLiked: liked, localFilePath: downloaded ? "\(vid).m4a" : nil))
                     }
                 }
                 for value in dict.values { search(value) }

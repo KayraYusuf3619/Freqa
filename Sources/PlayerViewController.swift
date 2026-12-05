@@ -1329,17 +1329,31 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
             inlineLyricsLabel.text = "No lyrics found yet — tap to search providers."
             return
         }
+        let para = NSMutableParagraphStyle()
+        para.lineSpacing = 4
+
+        guard inlineLyrics.contains(where: { $0.isSynced }) else {
+            let preview = inlineLyrics.prefix(5).map { $0.text }.joined(separator: "\n")
+            inlineLyricsLabel.attributedText = NSAttributedString(string: preview, attributes: [
+                .font: UIFont.systemFont(ofSize: 18, weight: .bold),
+                .foregroundColor: UIColor.white.withAlphaComponent(0.90),
+                .paragraphStyle: para
+            ])
+            return
+        }
+
+        let offset = LibraryStore.shared.lyricsSyncOffset(forSongId: song?.id ?? "")
+        let adjustedTime = currentTime + 0.18 - offset
+
         var active = 0
-        for (i, line) in inlineLyrics.enumerated() {
-            if currentTime >= line.timeInSeconds { active = i } else { break }
+        for (i, line) in inlineLyrics.enumerated() where line.isSynced {
+            if adjustedTime >= line.timeInSeconds { active = i } else { break }
         }
         let lineChanged = (active != inlineLyricIndex)
         inlineLyricIndex = active
 
         let endIdx = min(inlineLyrics.count, active + 4)
         let attr = NSMutableAttributedString()
-        let para = NSMutableParagraphStyle()
-        para.lineSpacing = 4
 
         for idx in active..<endIdx {
             let isCurrent = (idx == active)
@@ -1349,8 +1363,8 @@ class PlayerViewController: UIViewController, UIGestureRecognizerDelegate {
                 let nextStart = (idx + 1 < inlineLyrics.count) ? inlineLyrics[idx + 1].timeInSeconds : (line.timeInSeconds + max(3.0, line.duration))
                 let words = line.text.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
                 let span = max(0.8, (nextStart - line.timeInSeconds) * 0.88)
-                let progress = min(1.0, max(0.0, (currentTime - line.timeInSeconds) / span))
-                if words.count > 1 && line.timeInSeconds > 0 {
+                let progress = min(1.0, max(0.0, (adjustedTime - line.timeInSeconds) / span))
+                if words.count > 1 && line.timeInSeconds >= 0 {
                     let wordFloat = progress * Double(words.count)
                     for (wIdx, word) in words.enumerated() {
                         let wp = max(0.0, min(1.0, wordFloat - Double(wIdx)))

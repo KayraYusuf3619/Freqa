@@ -115,14 +115,14 @@ final class LibraryStore {
 
     // MARK: - Custom Playlists
     @discardableResult
-    func createPlaylist(title: String, subtitle: String = "Custom Playlist", initialSongs: [Song] = []) -> Playlist {
+    func createPlaylist(title: String, subtitle: String = "Custom Playlist", initialSongs: [Song] = [], coverUrl: String? = nil) -> Playlist {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = trimmed.isEmpty ? "My Playlist #\(customPlaylists.count + 1)" : trimmed
         let playlist = Playlist(
             id: "LOCAL_\(UUID().uuidString)",
             title: finalTitle,
             subtitle: subtitle,
-            coverUrl: initialSongs.first?.coverUrl,
+            coverUrl: coverUrl ?? initialSongs.first?.coverUrl,
             songs: initialSongs,
             isLocal: true,
             createdAt: Date()
@@ -235,6 +235,18 @@ final class LibraryStore {
 
     func cachedTracks(forPlaylistId playlistId: String) -> [Song] {
         return decode([Song].self, from: playlistTracksCacheFilename(for: playlistId)) ?? []
+    }
+
+    func appendCachedTracks(_ newSongs: [Song], forPlaylistId playlistId: String) {
+        guard !newSongs.isEmpty else { return }
+        var existing = cachedTracks(forPlaylistId: playlistId)
+        for song in newSongs where !existing.contains(where: { $0.id == song.id }) {
+            existing.append(song)
+        }
+        persist(existing, to: playlistTracksCacheFilename(for: playlistId))
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .libraryUpdated, object: nil)
+        }
     }
 
     /// Returns all playlists (custom + cached YouTube) that contain at least one downloaded/local track,
@@ -567,6 +579,23 @@ final class LibraryStore {
 
     func setSortOption(_ option: LibrarySortOption, forPlaylistId playlistId: String) {
         UserDefaults.standard.set(option.rawValue, forKey: "Freqa_PlaylistSort_\(playlistId)")
+    }
+
+    // MARK: - Per-Song Lyrics Sync Offset
+    func lyricsSyncOffset(forSongId songId: String) -> Double {
+        let key = "Freqa_LyricOffset_\(songId)"
+        guard UserDefaults.standard.object(forKey: key) != nil else { return 0.0 }
+        return UserDefaults.standard.double(forKey: key)
+    }
+
+    func setLyricsSyncOffset(_ offset: Double, forSongId songId: String) {
+        let key = "Freqa_LyricOffset_\(songId)"
+        let rounded = Double(round(offset * 10) / 10)
+        if abs(rounded) < 0.05 {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else {
+            UserDefaults.standard.set(rounded, forKey: key)
+        }
     }
 
     // MARK: - Sorting Helper

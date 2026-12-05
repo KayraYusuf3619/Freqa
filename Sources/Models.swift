@@ -132,12 +132,27 @@ struct LyricLine: Codable {
     let duration: Double
     let text: String
     var words: [LyricWord] = []
+    var isSynced: Bool = true
 
-    init(timeInSeconds: Double, duration: Double = 4.0, text: String, words: [LyricWord] = []) {
+    enum CodingKeys: String, CodingKey {
+        case timeInSeconds, duration, text, words, isSynced
+    }
+
+    init(timeInSeconds: Double, duration: Double = 4.0, text: String, words: [LyricWord] = [], isSynced: Bool = true) {
         self.timeInSeconds = timeInSeconds
         self.duration = duration
         self.text = text
         self.words = words
+        self.isSynced = isSynced
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        timeInSeconds = try container.decode(Double.self, forKey: .timeInSeconds)
+        duration = try container.decodeIfPresent(Double.self, forKey: .duration) ?? 4.0
+        text = try container.decode(String.self, forKey: .text)
+        words = try container.decodeIfPresent([LyricWord].self, forKey: .words) ?? []
+        isSynced = try container.decodeIfPresent(Bool.self, forKey: .isSynced) ?? (timeInSeconds >= 0)
     }
 }
 

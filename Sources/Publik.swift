@@ -18,7 +18,7 @@ extension PublikSignInUI {
 
 enum Publik {
     static let appSlug = "freqa"
-    static let appVersion = "3.3.5"
+    static let appVersion = "3.4.0"
     /// Freqa calls no AI model; it signs in with publik and counts usage.
     static let usesAI = false
     static let origin = ProcessInfo.processInfo.environment["PUBLIK_ORIGIN"] ?? "https://publikhq.com"

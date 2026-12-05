@@ -40,6 +40,8 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
     private let offsetLabel = UILabel()
     private let resetOffsetButton = UIButton(type: .system)
     private var currentOffset: Double = 0.0
+    private let visualSyncLeadSeconds: Double = 0.18
+    private var hasRefetchedWithDuration = false
 
     // Feathered Lyrics Container + TableView + Intro Waiting Dots
     private let tableContainer = UIView()
@@ -684,17 +686,31 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
 
     @objc private func offsetChanged() {
         currentOffset = Double(round(offsetSlider.value * 10) / 10)
-        offsetLabel.text = String(format: "Sync: %+.1fs", currentOffset)
+        offsetLabel.text = abs(currentOffset) < 0.05 ? "Sync: 0.0s" : String(format: "Sync: %+.1fs", currentOffset)
+        if let songId = song?.id {
+            LibraryStore.shared.setLyricsSyncOffset(currentOffset, forSongId: songId)
+        }
+        syncLyrics(to: HiddenPlayerManager.shared.currentTime, duration: HiddenPlayerManager.shared.duration)
     }
 
     @objc private func resetOffset() {
         offsetSlider.value = 0.0
         currentOffset = 0.0
         offsetLabel.text = "Sync: 0.0s"
+        if let songId = song?.id {
+            LibraryStore.shared.setLyricsSyncOffset(0.0, forSongId: songId)
+        }
+        syncLyrics(to: HiddenPlayerManager.shared.currentTime, duration: HiddenPlayerManager.shared.duration)
     }
 
-    private func loadLyrics() {
+    private func loadLyrics(isDurationRetry: Bool = false) {
         guard let song = song else { return }
+        if !isDurationRetry {
+            hasRefetchedWithDuration = false
+            currentOffset = LibraryStore.shared.lyricsSyncOffset(forSongId: song.id)
+            offsetSlider.value = Float(currentOffset)
+            offsetLabel.text = abs(currentOffset) < 0.05 ? "Sync: 0.0s" : String(format: "Sync: %+.1fs", currentOffset)
+        }
         lyrics.removeAll()
         currentLineIndex = -1
         tableView.reloadData()
@@ -702,18 +718,20 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
         if let offline = DownloadManager.shared.localLyrics(for: song.id) {
             self.lyrics = offline
             self.tableView.reloadData()
+            self.syncLyrics(to: HiddenPlayerManager.shared.currentTime, duration: HiddenPlayerManager.shared.duration)
             return
         }
 
         loadingIndicator.startAnimating()
         YouTubeManager.shared.fetchLyrics(song: song, provider: "LRCLIB") { [weak self] parsedLyrics in
-            guard let self = self else { return }
+            guard let self = self, self.song?.id == song.id else { return }
             self.loadingIndicator.stopAnimating()
             self.lyrics = parsedLyrics
-            if DownloadManager.shared.isSongDownloaded(song.id) && parsedLyrics.count > 1 {
+            if DownloadManager.shared.isSongDownloaded(song.id) && parsedLyrics.count > 1 && parsedLyrics.contains(where: { $0.isSynced }) {
                 DownloadManager.shared.saveOfflineLyrics(parsedLyrics, for: song.id)
             }
             self.tableView.reloadData()
+            self.syncLyrics(to: HiddenPlayerManager.shared.currentTime, duration: HiddenPlayerManager.shared.duration)
         }
     }
 
@@ -732,18 +750,34 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
     @objc private func handleTimeUpdate(_ notification: Notification) {
         guard let timeData = notification.userInfo as? [String: Double],
               let currentTime = timeData["currentTime"] else { return }
+        let dur = timeData["duration"] ?? HiddenPlayerManager.shared.duration
+        syncLyrics(to: currentTime, duration: dur)
+    }
 
-        if let dur = timeData["duration"], dur > 0, !isScrubbingMini {
+    private func syncLyrics(to currentTime: Double, duration dur: Double) {
+        if dur > 0 && !isScrubbingMini {
             miniScrubber.maximumValue = Float(dur)
             miniScrubber.value = Float(currentTime)
         }
 
         guard !lyrics.isEmpty else { return }
 
-        currentAdjustedTime = currentTime - currentOffset
+        // If lyrics loaded before AVPlayer knew the exact track duration and fell back to plain text, retry once now
+        let hasAnySynced = lyrics.contains(where: { $0.isSynced })
+        if !hasAnySynced {
+            waitingDotsView.isHidden = true
+            waitingDotsView.setAnimating(false)
+            if !hasRefetchedWithDuration, dur > 15, let s = song, !DownloadManager.shared.isSongDownloaded(s.id), lyrics.count > 1 {
+                hasRefetchedWithDuration = true
+                loadLyrics(isDurationRetry: true)
+            }
+            return
+        }
+
+        currentAdjustedTime = currentTime + visualSyncLeadSeconds - currentOffset
         var activeIndex = -1
 
-        for (index, line) in lyrics.enumerated() {
+        for (index, line) in lyrics.enumerated() where line.isSynced {
             if currentAdjustedTime >= line.timeInSeconds {
                 activeIndex = index
             } else {
@@ -863,8 +897,8 @@ class LyricsViewController: UIViewController, UITableViewDelegate, UITableViewDa
             cell.animateTapBounce()
         }
         FreqaHaptics.light()
-        if line.timeInSeconds > 0 {
-            HiddenPlayerManager.shared.seek(to: line.timeInSeconds + currentOffset)
+        if line.isSynced && line.timeInSeconds >= 0 {
+            HiddenPlayerManager.shared.seek(to: max(0, line.timeInSeconds + currentOffset))
         }
     }
 }
@@ -1017,6 +1051,12 @@ class LyricCell: UITableViewCell {
                 .foregroundColor: isSelectedForShare ? UIColor.white : UIColor.white.withAlphaComponent(0.58),
                 .paragraphStyle: paragraph
             ])
+        } else if !line.isSynced {
+            lyricLabel.attributedText = NSAttributedString(string: line.text, attributes: [
+                .font: UIFont.systemFont(ofSize: 21, weight: .semibold),
+                .foregroundColor: UIColor.white.withAlphaComponent(0.90),
+                .paragraphStyle: paragraph
+            ])
         } else if !isActive {
             let depthAlpha: CGFloat
             if isPast {
@@ -1050,7 +1090,7 @@ class LyricCell: UITableViewCell {
             let elapsed = max(0, currentTime - line.timeInSeconds)
             let progress = min(1.0, elapsed / totalDuration)
 
-            if words.count > 1 && line.timeInSeconds > 0 {
+            if words.count > 1 && line.timeInSeconds >= 0 {
                 let activeWordFloat = progress * Double(words.count)
                 let attributed = NSMutableAttributedString()
                 for (idx, word) in words.enumerated() {

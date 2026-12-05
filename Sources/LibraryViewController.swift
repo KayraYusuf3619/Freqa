@@ -2,7 +2,7 @@ import UIKit
 import UniformTypeIdentifiers
 import PhotosUI
 
-class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewDataSource, UISearchResultsUpdating, UIDocumentPickerDelegate, PHPickerViewControllerDelegate {
+class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewDataSource, UISearchResultsUpdating, UIDocumentPickerDelegate {
     private enum LibraryTab: Int {
         case liked = 0
         case playlists = 1
@@ -36,8 +36,6 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
     private let downloadPauseButton = UIButton(type: .system)
     private let downloadStopButton = UIButton(type: .system)
     private var downloadBarHeightConstraint: NSLayoutConstraint!
-
-    private var editingCoverPlaylistId: String?
 
     var downloadedSongs: [Song] = []
     var ytPlaylists: [Playlist] = []
@@ -134,6 +132,9 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
                 SongContextMenu.showToast("Select tracks (or tap Select All) → + Playlist", in: self)
             }
         })
+        sheet.addAction(UIAlertAction(title: "Import from Spotify Playlist", style: .default) { [weak self] _ in
+            self?.presentSpotifyImportAlert()
+        })
         sheet.addAction(UIAlertAction(title: "Import Local Audio Files (MP3/M4A/WAV/FLAC)", style: .default) { [weak self] _ in
             self?.presentAudioDocumentPicker()
         })
@@ -201,42 +202,55 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
         }
     }
 
-    // MARK: - Playlist Cover Photo Picker
-    private func presentPlaylistCoverOptions(for playlist: Playlist) {
-        let sheet = UIAlertController(title: playlist.title, message: "Customize playlist cover photo", preferredStyle: .actionSheet)
-        sheet.addAction(UIAlertAction(title: "Choose Photo from Library", style: .default) { [weak self] _ in
-            guard let self = self else { return }
-            self.editingCoverPlaylistId = playlist.id
-            var config = PHPickerConfiguration()
-            config.filter = .images
-            config.selectionLimit = 1
-            let picker = PHPickerViewController(configuration: config)
-            picker.delegate = self
-            self.present(picker, animated: true)
-        })
-        if LibraryStore.shared.customCoverImage(forPlaylistId: playlist.id) != nil {
-            sheet.addAction(UIAlertAction(title: "Reset to Original Cover", style: .destructive) { [weak self] _ in
-                LibraryStore.shared.removeCustomCover(forPlaylistId: playlist.id)
-                self?.tableView.reloadData()
-                if let self = self { SongContextMenu.showToast("Cover reset", in: self) }
-            })
+    // MARK: - Import Public Spotify Playlist
+    private func presentSpotifyImportAlert() {
+        let alert = UIAlertController(
+            title: "Import Spotify Playlist",
+            message: "Paste a public Spotify playlist link (open.spotify.com/playlist/...).",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.placeholder = "https://open.spotify.com/playlist/..."
+            tf.keyboardType = .URL
+            tf.autocapitalizationType = .none
+            tf.autocorrectionType = .no
+            if let clip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+               (clip.contains("spotify.com/playlist") || clip.contains("spotify:playlist:") || clip.contains("spotify.link")) {
+                tf.text = clip
+            }
         }
-        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        present(sheet, animated: true)
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Import", style: .default) { [weak self] _ in
+            guard let self = self else { return }
+            let input = alert.textFields?.first?.text ?? ""
+            self.startSpotifyImport(linkOrId: input)
+        })
+        present(alert, animated: true)
     }
 
-    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-        picker.dismiss(animated: true)
-        guard let plId = editingCoverPlaylistId,
-              let provider = results.first?.itemProvider,
-              provider.canLoadObject(ofClass: UIImage.self) else { return }
-        editingCoverPlaylistId = nil
-        provider.loadObject(ofClass: UIImage.self) { [weak self] obj, _ in
-            guard let image = obj as? UIImage else { return }
-            DispatchQueue.main.async {
-                LibraryStore.shared.setCustomCover(image, forPlaylistId: plId)
-                self?.tableView.reloadData()
-                if let self = self { SongContextMenu.showToast("Playlist cover updated", in: self) }
+    private func startSpotifyImport(linkOrId: String) {
+        let progressAlert = UIAlertController(
+            title: "Importing Spotify Playlist",
+            message: "Reading tracks from Spotify...",
+            preferredStyle: .alert
+        )
+        present(progressAlert, animated: true)
+
+        SpotifyImporter.shared.importPlaylist(from: linkOrId) { done, total, currentTrack in
+            progressAlert.message = "Matching \(done) / \(total): \(currentTrack)"
+        } completion: { [weak self] result in
+            progressAlert.dismiss(animated: true) {
+                guard let self = self else { return }
+                switch result {
+                case .success(let info):
+                    self.selectedSegmentIndex = LibraryTab.playlists.rawValue
+                    self.filterPillBar.select(index: self.selectedSegmentIndex, animated: true, notify: false)
+                    self.exitMultiSelect()
+                    self.reloadTableAndEmptyState()
+                    SongContextMenu.showToast("Imported \"\(info.playlist.title)\" (\(info.matched)/\(info.total))", in: self)
+                case .failure(let error):
+                    SongContextMenu.showToast(error.localizedDescription, in: self)
+                }
             }
         }
     }
@@ -821,9 +835,7 @@ class LibraryViewController: UIViewController, UITableViewDelegate, UITableViewD
             guard indexPath.row < displayedPlaylists.count else { return UITableViewCell() }
             let pl = displayedPlaylists[indexPath.row]
             let cell = tableView.dequeueReusableCell(withIdentifier: PlaylistRowCell.reuseId, for: indexPath) as! PlaylistRowCell
-            cell.configure(with: pl) { [weak self] in
-                self?.presentPlaylistCoverOptions(for: pl)
-            }
+            cell.configure(with: pl)
             return cell
 
         case .artists:
@@ -975,8 +987,6 @@ class PlaylistRowCell: UITableViewCell {
     private let coverView = UIImageView()
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
-    private let editCoverButton = UIButton(type: .system)
-    var onEditCover: (() -> Void)?
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
@@ -1011,12 +1021,6 @@ class PlaylistRowCell: UITableViewCell {
         textStack.spacing = 3
         contentView.addSubview(textStack)
 
-        editCoverButton.translatesAutoresizingMaskIntoConstraints = false
-        editCoverButton.setImage(UIImage(systemName: "photo.badge.plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)), for: .normal)
-        editCoverButton.tintColor = FreqaTheme.textSecondary
-        editCoverButton.addTarget(self, action: #selector(editCoverTapped), for: .touchUpInside)
-        contentView.addSubview(editCoverButton)
-
         NSLayoutConstraint.activate([
             highlightBackdrop.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 2),
             highlightBackdrop.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -2),
@@ -1030,12 +1034,7 @@ class PlaylistRowCell: UITableViewCell {
 
             textStack.leadingAnchor.constraint(equalTo: coverView.trailingAnchor, constant: 12),
             textStack.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-            textStack.trailingAnchor.constraint(equalTo: editCoverButton.leadingAnchor, constant: -6),
-
-            editCoverButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -4),
-            editCoverButton.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
-            editCoverButton.widthAnchor.constraint(equalToConstant: 36),
-            editCoverButton.heightAnchor.constraint(equalToConstant: 36)
+            textStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -14)
         ])
     }
 
@@ -1055,11 +1054,9 @@ class PlaylistRowCell: UITableViewCell {
         coverView.image = nil
         highlightBackdrop.alpha = 0
         contentView.transform = .identity
-        onEditCover = nil
     }
 
-    func configure(with playlist: Playlist, onEditCover: @escaping () -> Void) {
-        self.onEditCover = onEditCover
+    func configure(with playlist: Playlist) {
         titleLabel.text = playlist.title
         if playlist.subtitle.hasPrefix("Offline") {
             subtitleLabel.text = playlist.subtitle
@@ -1082,11 +1079,6 @@ class PlaylistRowCell: UITableViewCell {
             coverView.contentMode = .center
             coverView.image = UIImage(systemName: playlist.isLocal ? "rectangle.stack.badge.plus" : "music.note.list")
         }
-    }
-
-    @objc private func editCoverTapped() {
-        FreqaHaptics.light()
-        onEditCover?()
     }
 }
 

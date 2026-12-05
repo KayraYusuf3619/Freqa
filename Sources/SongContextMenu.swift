@@ -92,6 +92,21 @@ final class SongContextMenu {
             })
         }
 
+        if UserDefaults.standard.string(forKey: "YTCookies") != nil {
+            let ytEditable = LibraryStore.shared.cachedYTPlaylists.filter { YouTubeManager.editablePlaylistId(from: $0.id) != nil }
+            for pl in ytEditable {
+                sheet.addAction(UIAlertAction(title: "YT • \(pl.title)", style: .default) { _ in
+                    YouTubeManager.shared.addSongs([song], toYouTubePlaylist: pl.id) { ok, _, err in
+                        if ok {
+                            showToast("Added to \(pl.title) (YouTube Music)", in: presenter)
+                        } else {
+                            showToast(err ?? "Could not add to YouTube playlist", in: presenter)
+                        }
+                    }
+                })
+            }
+        }
+
         sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         if let pop = sheet.popoverPresentationController {
             pop.sourceView = presenter.view
@@ -129,6 +144,22 @@ final class SongContextMenu {
                 showToast(added > 0 ? "Added \(added) track(s) to \(pl.title)" : "Already in \(pl.title)", in: presenter)
                 onCompleted?()
             })
+        }
+
+        if UserDefaults.standard.string(forKey: "YTCookies") != nil {
+            let ytEditable = LibraryStore.shared.cachedYTPlaylists.filter { YouTubeManager.editablePlaylistId(from: $0.id) != nil }
+            for pl in ytEditable {
+                sheet.addAction(UIAlertAction(title: "YT • \(pl.title)", style: .default) { _ in
+                    YouTubeManager.shared.addSongs(songs, toYouTubePlaylist: pl.id) { ok, count, err in
+                        if ok {
+                            showToast("Added \(count) track(s) to \(pl.title) (YouTube Music)", in: presenter)
+                            onCompleted?()
+                        } else {
+                            showToast(err ?? "Could not add to YouTube playlist", in: presenter)
+                        }
+                    }
+                })
+            }
         }
 
         sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))

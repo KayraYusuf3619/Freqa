@@ -319,4 +319,67 @@ final class FreqaTests: XCTestCase {
         gateVC.view.layoutIfNeeded()
         XCTAssertNotNil(gateVC.view)
     }
+
+    // MARK: - 9. Spotify Playlist Importer, YT Playlist Edit, and Lyrics Sync Tests
+
+    func testSpotifyPlaylistIdAndEmbedParser() {
+        XCTAssertEqual(
+            SpotifyImporter.extractPlaylistId(from: "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc123"),
+            "37i9dQZF1DXcBWIGoYBM5M"
+        )
+        XCTAssertEqual(
+            SpotifyImporter.extractPlaylistId(from: "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"),
+            "37i9dQZF1DXcBWIGoYBM5M"
+        )
+        XCTAssertNil(SpotifyImporter.extractPlaylistId(from: "https://youtube.com/watch?v=dQw4w9WgXcQ"))
+
+        let sampleHTML = """
+        <html><body><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"title":"Late Night Synth","visualIdentity":{"image":[{"url":"https://i.scdn.co/image/cover640"}]},"trackList":[{"title":"Eventually","subtitle":"Tame\u{00A0}Impala","duration":319000},{"title":"Midnight City","subtitle":"M83","duration":243000}]}}}}}}</script></body></html>
+        """
+        let parsed = SpotifyImporter.parseEmbedHTML(sampleHTML, playlistId: "37i9dQZF1DXcBWIGoYBM5M")
+        XCTAssertEqual(parsed?.title, "Late Night Synth")
+        XCTAssertEqual(parsed?.coverUrl, "https://i.scdn.co/image/cover640")
+        XCTAssertEqual(parsed?.tracks.count, 2)
+        XCTAssertEqual(parsed?.tracks.first?.title, "Eventually")
+        XCTAssertEqual(parsed?.tracks.first?.artist, "Tame Impala")
+        XCTAssertEqual(parsed?.tracks.first?.durationSeconds ?? 0, 319.0, accuracy: 0.1)
+    }
+
+    func testYouTubeEditablePlaylistIdFilter() {
+        XCTAssertNil(YouTubeManager.editablePlaylistId(from: "VLLM"))
+        XCTAssertNil(YouTubeManager.editablePlaylistId(from: "RDAMVMabc"))
+        XCTAssertNil(YouTubeManager.editablePlaylistId(from: "FEmusic_liked_playlists"))
+        XCTAssertNil(YouTubeManager.editablePlaylistId(from: "LOCAL_12345"))
+        XCTAssertEqual(YouTubeManager.editablePlaylistId(from: "VLPLabc123456"), "PLabc123456")
+        XCTAssertEqual(YouTubeManager.editablePlaylistId(from: "PLabc123456"), "PLabc123456")
+    }
+
+    func testLRCParserMultiTimestampAndSorting() {
+        let lrc = """
+        [offset:500]
+        [00:10.50][00:45.00]Chorus line
+        [00:05.50]Intro line
+        """
+        let lines = YouTubeManager.shared.parseLRCWithWordSync(lrc)
+        XCTAssertEqual(lines.count, 3)
+        // [00:05.50] - 0.5s offset = 5.0s should come FIRST after chronological sorting
+        XCTAssertEqual(lines[0].text, "Intro line")
+        XCTAssertEqual(lines[0].timeInSeconds, 5.0, accuracy: 0.05)
+        XCTAssertEqual(lines[1].text, "Chorus line")
+        XCTAssertEqual(lines[1].timeInSeconds, 10.0, accuracy: 0.05)
+        XCTAssertEqual(lines[2].text, "Chorus line")
+        XCTAssertEqual(lines[2].timeInSeconds, 44.5, accuracy: 0.05)
+        XCTAssertTrue(lines.allSatisfy { $0.isSynced })
+    }
+
+    func testPerSongLyricsSyncOffsetPersistence() {
+        let testId = "LYRIC_OFFSET_\(UUID().uuidString)"
+        XCTAssertEqual(LibraryStore.shared.lyricsSyncOffset(forSongId: testId), 0.0, accuracy: 0.01)
+
+        LibraryStore.shared.setLyricsSyncOffset(1.4, forSongId: testId)
+        XCTAssertEqual(LibraryStore.shared.lyricsSyncOffset(forSongId: testId), 1.4, accuracy: 0.01)
+
+        LibraryStore.shared.setLyricsSyncOffset(0.0, forSongId: testId)
+        XCTAssertEqual(LibraryStore.shared.lyricsSyncOffset(forSongId: testId), 0.0, accuracy: 0.01)
+    }
 }

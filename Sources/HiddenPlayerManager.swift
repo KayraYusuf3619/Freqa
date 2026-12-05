@@ -20,6 +20,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private var fadeOutTimer: Timer?
     private var isTransitioningTrack = false
     private var lastRecordedPlaySongId: String?
+    private var lastNowPlayingInfoUpdate: Date = .distantPast
     private var activeSongPlayStartTime: Date?
     private var activeLoadToken = UUID()
     private var hasHandedOffWebStreamToNative = false
@@ -806,7 +807,7 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         // Immediately preload next track in background for instant, gapless transitions
         preloadNextTrackIfNeeded()
 
-        let interval = CMTime(seconds: 0.1, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+        let interval = CMTime(seconds: 0.05, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
         timeObserverToken = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             guard let self = self,
                   self.avPlayer === newPlayer,
@@ -837,11 +838,14 @@ class HiddenPlayerManager: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         let timeData: [String: Double] = ["currentTime": cTime, "duration": dur]
         NotificationCenter.default.post(name: .timeUpdated, object: nil, userInfo: timeData)
 
-        var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [String: Any]()
-        nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = dur
-        nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = cTime
-        nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? Double(AudioSettingsManager.shared.playbackSpeed) : 0.0
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+        if Date().timeIntervalSince(lastNowPlayingInfoUpdate) >= 1.0 {
+            lastNowPlayingInfoUpdate = Date()
+            var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [String: Any]()
+            nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = dur
+            nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = cTime
+            nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? Double(AudioSettingsManager.shared.playbackSpeed) : 0.0
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo
+        }
 
         // TRUE OVERLAPPING CROSSFADE: start next track while current track fades out!
         let crossfade = AudioSettingsManager.shared.crossfadeSeconds
